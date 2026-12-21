@@ -355,6 +355,10 @@ static void prv_live_expiry_callback(void *context) {
   for (int i = s_manager.pending_alarm_count - 1; i >= 0; --i) {
     Alarm *alarm = &s_manager.pending_alarms[i];
     if (alarm->live_key && alarm->scheduled_time <= now) {
+      // The system is showing its finish popup now, so leave the timer itself alone and only
+      // drop it from Billy's list.
+      alarm->live_key = 0;
+      alarm->wakeup_id = NO_WAKEUP_ID;
       prv_remove_alarm(i);
       changed = true;
     }
@@ -611,6 +615,11 @@ bool alarm_manager_maybe_alarm() {
     // Opened from a live timer's popup, which already vibrated: show the snooze screen quietly.
     s_has_finished_live_alarm = false;
     BOBBY_LOG(APP_LOG_LEVEL_INFO, "Opened from live timer %d's popup.", s_finished_live_alarm.live_key);
+#if BILLY_LIVE_TIMERS
+    // The user is done with the popup: take the finished timer off the timeline and out of
+    // Timeline Peek, where it would otherwise linger until the end of its last minute.
+    live_timer_cancel(s_finished_live_alarm.live_key);
+#endif
     alarm_window_push(s_finished_live_alarm.scheduled_time, s_finished_live_alarm.is_timer,
                       s_finished_live_alarm.name, false);
     if (s_finished_live_alarm.name) {
