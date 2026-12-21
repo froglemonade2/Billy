@@ -152,6 +152,10 @@ exports.getDeclarations = function() {
 
 exports.shouldExpose = function(prompt) {
     return /\b(timer|timers|alarm|alarms|remind|reminder|reminders|wake\s+me)\b/i.test(prompt) ||
+        // "Countdown ten seconds", "count down from 5 minutes", "stopwatch", "snooze".
+        /\b(countdown|count\s*down|stopwatch|snooze)\b/i.test(prompt) ||
+        // A duration on its own, such as "ten seconds" or "5 min", is most often a timer.
+        /\b(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty|forty-five|sixty|ninety|half an?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b/i.test(prompt) ||
         /\b(cancel|delete|remove|list|show|check|get|create|add|make|schedule|start)\b.*\b(timer|timers|alarm|alarms|reminder|reminders)\b/i.test(prompt) ||
         /\b(set|use|change|switch|enable|disable|turn)\b.*\b(unit|units|metric|imperial|language|vibration|vibrate|quick launch|confirm|transcript|transcripts)\b/i.test(prompt);
 }
