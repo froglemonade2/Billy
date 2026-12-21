@@ -73,7 +73,7 @@ static void prv_load(Window *window) {
   data->text_layer = formatted_text_layer_create(GRect(5 + ROUND_TEXT_INSET, 0, bounds.size.w - 10 - ROUND_TEXT_INSET * 2, 5000));
   formatted_text_layer_set_text(data->text_layer, data->text);
   GSize content_size = formatted_text_layer_get_content_size(data->text_layer);
-  layer_set_frame(data->text_layer, GRect(5, 0, bounds.size.w - 10, content_size.h + 10));
+  layer_set_frame(data->text_layer, GRect(5 + ROUND_TEXT_INSET, 0, bounds.size.w - 10 - ROUND_TEXT_INSET * 2, content_size.h + 10));
   data->scroll_layer = scroll_layer_create(GRect(0, 0, bounds.size.w, bounds.size.h));
   scroll_layer_set_shadow_hidden(data->scroll_layer, true);
   scroll_layer_set_content_size(data->scroll_layer, layer_get_frame(data->text_layer).size);
