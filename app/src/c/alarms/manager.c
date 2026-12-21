@@ -51,6 +51,9 @@ static void prv_wakeup_handler(WakeupId wakeup_id, int32_t cookie);
 static bool prv_try_start_live(Alarm *alarm);
 static void prv_stop_alarm(Alarm *alarm);
 static void prv_promote_to_live();
+static void prv_insert_alarm(Alarm *alarm);
+static void prv_park_finished(const Alarm *alarm);
+static bool prv_adopt_parked();
 
 #define MAX_ALARMS 8
 #define ALARM_NAME_SIZE 32
@@ -73,6 +76,24 @@ static bool s_has_finished_live_alarm;
 // The alarm that last became a live timer, which may not be in the list yet while it is added.
 static time_t s_last_live_time;
 
+// Live timers that went off and whose popup may still be snoozed or restarted by the user, which the
+// system does without Billy. They leave Billy's list when they go off, and come back if the timer
+// runs again under the same key.
+typedef struct {
+  uint8_t live_key; // 0 = empty slot
+  bool is_timer;
+  uint32_t duration_s;
+  char name[ALARM_NAME_SIZE];
+} ParkedAlarm;
+#if BILLY_LIVE_TIMERS
+#define MAX_PARKED LIVE_TIMER_MAX_PER_APP
+#else
+#define MAX_PARKED 1
+#endif
+static ParkedAlarm s_parked[MAX_PARKED];
+// How often to look at parked timers while Billy is open, to pick up a snooze from the popup.
+#define PARKED_POLL_S 5
+
 // Drops live alarms from the list once the system has popped them up while Billy is open.
 static AppTimer *s_live_expiry_timer;
 static void prv_schedule_live_expiry();
@@ -83,8 +104,40 @@ void alarm_manager_init() {
   s_manager.pending_alarm_count = 0;
   s_manager.app_message_handle = events_app_message_register_inbox_received(prv_handle_app_message_inbox_received, NULL);
   prv_load_alarms();
+  if (prv_adopt_parked()) {
+    prv_save_alarms();
+  }
   prv_promote_to_live();
   prv_schedule_live_expiry();
+}
+
+// Adds a heap-allocated alarm to the list, keeping it sorted by time. Takes ownership of it.
+static void prv_insert_alarm(Alarm *alarm) {
+  ++s_manager.pending_alarm_count;
+  if (s_manager.pending_alarm_count == 1) {
+    s_manager.pending_alarms = alarm;
+  } else {
+    // Insert the new alarm in order, so the expiry time is always ascending.
+    Alarm *new_alarms = bmalloc(sizeof(Alarm) * s_manager.pending_alarm_count);
+    int i = 0;
+    for (; i < s_manager.pending_alarm_count - 1; ++i) {
+      if (s_manager.pending_alarms[i].scheduled_time < alarm->scheduled_time) {
+        new_alarms[i] = s_manager.pending_alarms[i];
+      } else {
+        new_alarms[i] = *alarm;
+        for (int j = i; j < s_manager.pending_alarm_count - 1; ++j) {
+          new_alarms[j+1] = s_manager.pending_alarms[j];
+        }
+        break;
+      }
+    }
+    if (i == s_manager.pending_alarm_count - 1) {
+      new_alarms[i] = *alarm;
+    }
+    free(s_manager.pending_alarms);
+    s_manager.pending_alarms = new_alarms;
+    free(alarm);
+  }
 }
 
 static int prv_schedule_wakeup(time_t when) {
@@ -187,31 +240,7 @@ int alarm_manager_add_alarm_with_duration(time_t when, bool is_timer, char* name
     }
   }
 
-  ++s_manager.pending_alarm_count;
-  if (s_manager.pending_alarm_count == 1) {
-    s_manager.pending_alarms = alarm;
-  } else {
-    // Insert the new alarm in order, so the expiry time is always ascending.
-    Alarm *new_alarms = bmalloc(sizeof(Alarm) * s_manager.pending_alarm_count);
-    int i = 0;
-    for (; i < s_manager.pending_alarm_count - 1; ++i) {
-      if (s_manager.pending_alarms[i].scheduled_time < alarm->scheduled_time) {
-        new_alarms[i] = s_manager.pending_alarms[i];
-      } else {
-        new_alarms[i] = *alarm;
-        for (int j = i; j < s_manager.pending_alarm_count - 1; ++j) {
-          new_alarms[j+1] = s_manager.pending_alarms[j];
-        }
-        break;
-      }
-    }
-    if (i == s_manager.pending_alarm_count - 1) {
-      new_alarms[i] = *alarm;
-    }
-    free(s_manager.pending_alarms);
-    s_manager.pending_alarms = new_alarms;
-    free(alarm);
-  }
+  prv_insert_alarm(alarm);
   prv_save_alarms();
   return 0;
 }
@@ -253,6 +282,10 @@ static LiveTimerStyle prv_live_style(bool is_timer) {
     style.digits = LiveTimerDigitsMedium;
     style.vibe = LiveTimerVibeInsistent;
   }
+#if defined(LIVE_TIMER_DEFAULT_SNOOZE_S)
+  // The popup's Snooze waits this long; Restart runs the timer again for its full length.
+  style.snooze_s = is_timer ? 60 : 600;
+#endif
 #if defined(LIVE_TIMER_FINISH_TEXT_SIZE)
   // The popup says "Timer done" unless told otherwise.
   strncpy(style.finish_text, is_timer ? "Time's up!" : "Alarm!", sizeof(style.finish_text) - 1);
@@ -286,6 +319,11 @@ static uint8_t prv_free_live_key() {
       if (s_manager.pending_alarms[i].live_key == key) {
         used = true;
         break;
+      }
+    }
+    for (int i = 0; i < MAX_PARKED; ++i) {
+      if (s_parked[i].live_key == key) {
+        used = true;
       }
     }
     if (!used) {
@@ -365,12 +403,16 @@ static void prv_live_expiry_callback(void *context) {
     Alarm *alarm = &s_manager.pending_alarms[i];
     if (alarm->live_key && alarm->scheduled_time <= now) {
       // The system is showing its finish popup now, so leave the timer itself alone and only
-      // drop it from Billy's list.
+      // drop it from Billy's list. It stays parked in case the popup snoozes or restarts it.
+      prv_park_finished(alarm);
       alarm->live_key = 0;
       alarm->wakeup_id = NO_WAKEUP_ID;
       prv_remove_alarm(i);
       changed = true;
     }
+  }
+  if (prv_adopt_parked()) {
+    changed = true;
   }
   if (changed) {
     prv_save_alarms();
@@ -386,15 +428,96 @@ static void prv_schedule_live_expiry() {
     s_live_expiry_timer = NULL;
   }
   const time_t now = time(NULL);
+  time_t wait_s = -1;
   for (int i = 0; i < s_manager.pending_alarm_count; ++i) {
     Alarm *alarm = &s_manager.pending_alarms[i];
     if (alarm->live_key) {
       // The list is sorted by time, so this is the next one due.
-      const time_t wait_s = alarm->scheduled_time > now ? alarm->scheduled_time - now : 0;
-      s_live_expiry_timer = app_timer_register((uint32_t)(wait_s * 1000 + 500), prv_live_expiry_callback, NULL);
+      wait_s = alarm->scheduled_time > now ? alarm->scheduled_time - now : 0;
+      break;
+    }
+  }
+  for (int i = 0; i < MAX_PARKED; ++i) {
+    if (s_parked[i].live_key && (wait_s < 0 || wait_s > PARKED_POLL_S)) {
+      wait_s = PARKED_POLL_S;
+    }
+  }
+  if (wait_s >= 0) {
+    s_live_expiry_timer = app_timer_register((uint32_t)(wait_s * 1000 + 500), prv_live_expiry_callback, NULL);
+  }
+#endif
+}
+
+static void prv_save_parked() {
+  bool any = false;
+  for (int i = 0; i < MAX_PARKED; ++i) {
+    any = any || s_parked[i].live_key;
+  }
+  if (any) {
+    persist_write_data(PERSIST_KEY_ALARM_PARKED, s_parked, sizeof(s_parked));
+  } else {
+    persist_delete(PERSIST_KEY_ALARM_PARKED);
+  }
+}
+
+static void prv_park_finished(const Alarm *alarm) {
+  for (int i = 0; i < MAX_PARKED; ++i) {
+    if (s_parked[i].live_key == 0 || s_parked[i].live_key == alarm->live_key) {
+      memset(&s_parked[i], 0, sizeof(ParkedAlarm));
+      s_parked[i].live_key = alarm->live_key;
+      s_parked[i].is_timer = alarm->is_timer;
+      s_parked[i].duration_s = alarm->duration_s;
+      if (alarm->name) {
+        strncpy(s_parked[i].name, alarm->name, ALARM_NAME_SIZE - 1);
+      }
+      prv_save_parked();
       return;
     }
   }
+}
+
+// Brings parked timers that the popup snoozed or restarted back into the list, and forgets those
+// the user dismissed or that are gone. Returns whether the list changed.
+static bool prv_adopt_parked() {
+#if BILLY_LIVE_TIMERS
+  bool list_changed = false;
+  bool parked_changed = false;
+  const time_t now = time(NULL);
+  for (int i = 0; i < MAX_PARKED; ++i) {
+    ParkedAlarm *parked = &s_parked[i];
+    if (parked->live_key == 0) {
+      continue;
+    }
+    const int32_t seconds = live_timer_get_seconds(parked->live_key);
+    if (seconds == 0) {
+      continue; // Still showing as finished: the user may yet act on the popup.
+    }
+    if (seconds > 0 && s_manager.pending_alarm_count < MAX_ALARMS) {
+      BOBBY_LOG(APP_LOG_LEVEL_INFO, "Live timer %d runs again (%d s left).", parked->live_key, (int)seconds);
+      Alarm *alarm = bmalloc(sizeof(Alarm));
+      alarm->scheduled_time = now + seconds;
+      alarm->wakeup_id = NO_WAKEUP_ID;
+      alarm->live_key = parked->live_key;
+      alarm->is_timer = parked->is_timer;
+      alarm->duration_s = parked->duration_s;
+      alarm->name = NULL;
+      const size_t name_len = strlen(parked->name);
+      if (name_len > 0) {
+        alarm->name = bmalloc(name_len + 1);
+        memcpy(alarm->name, parked->name, name_len + 1);
+      }
+      prv_insert_alarm(alarm);
+      list_changed = true;
+    }
+    memset(parked, 0, sizeof(ParkedAlarm));
+    parked_changed = true;
+  }
+  if (parked_changed) {
+    prv_save_parked();
+  }
+  return list_changed;
+#else
+  return false;
 #endif
 }
 
@@ -430,6 +553,10 @@ static void prv_read_times(time_t *times) {
 }
 
 static void prv_load_alarms() {
+  memset(s_parked, 0, sizeof(s_parked));
+  if (persist_get_size(PERSIST_KEY_ALARM_PARKED) == (int)sizeof(s_parked)) {
+    persist_read_data(PERSIST_KEY_ALARM_PARKED, s_parked, sizeof(s_parked));
+  }
   int alarm_count_one = persist_read_int(PERSIST_KEY_ALARM_COUNT_ONE);
   int alarm_count_two = persist_read_int(PERSIST_KEY_ALARM_COUNT_TWO);
   int alarm_count = alarm_count_one < alarm_count_two ? alarm_count_one : alarm_count_two;
@@ -497,6 +624,23 @@ static void prv_load_alarms() {
 
     const bool is_launch_alarm = alarm->live_key ? (launch_live_key == alarm->live_key)
                                                  : (launched_for_wakeup && launch_id == alarm->wakeup_id);
+#if BILLY_LIVE_TIMERS
+    if (alarm->live_key && !is_launch_alarm) {
+      const int32_t seconds = live_timer_get_seconds(alarm->live_key);
+      if (seconds > 0) {
+        // The popup may have snoozed or restarted it since we last looked.
+        alarm->scheduled_time = time(NULL) + seconds;
+      } else if (seconds == 0) {
+        // It went off while Billy was closed; its popup may still snooze or restart it.
+        prv_park_finished(alarm);
+        did_drop_entries = true;
+        if (alarm->name) {
+          free(alarm->name);
+        }
+        continue;
+      }
+    }
+#endif
     if (!prv_alarm_still_pending(alarm) && !is_launch_alarm) {
       BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Alarm (key %d, wakeup %d, at %d) no longer exists; dropping.",
                 alarm->live_key, (int)alarm->wakeup_id, (int)alarm->scheduled_time);
