@@ -20,6 +20,7 @@
 #include <pebble.h>
 
 // vibrate is false when the system's live timer popup already alerted the user.
-void alarm_window_push(time_t alarm_time, bool is_timer, char *name, bool vibrate);
+// duration_s is the timer's original length; when it is set, Select restarts the timer.
+void alarm_window_push(time_t alarm_time, bool is_timer, char *name, uint32_t duration_s, bool vibrate);
 
 #endif

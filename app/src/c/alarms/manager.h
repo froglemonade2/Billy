@@ -24,6 +24,9 @@ typedef struct Alarm Alarm;
 
 void alarm_manager_init();
 int alarm_manager_add_alarm(time_t when, bool is_timer, char* name, bool conversational);
+// Like alarm_manager_add_alarm, but keeps the timer's original length (for snooze and restart).
+int alarm_manager_add_alarm_with_duration(time_t when, bool is_timer, char* name, bool conversational,
+                                          uint32_t duration_s);
 int alarm_manager_cancel_alarm(time_t when, bool is_timer);
 int alarm_manager_get_alarm_count();
 Alarm* alarm_manager_get_alarm(int index);

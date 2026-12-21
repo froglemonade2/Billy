@@ -29,6 +29,7 @@ struct Alarm {
   time_t scheduled_time;
   WakeupId wakeup_id; // NO_WAKEUP_ID while the alarm runs as a live timer.
   uint8_t live_key;   // Live timer key, or 0 if the alarm uses a wakeup.
+  uint32_t duration_s; // How long the timer was first set for, so it can be restarted. 0 for alarms.
   char *name;
   bool is_timer; // what's the difference between an alarm and a timer? the user's intention.
 };
@@ -109,6 +110,13 @@ static int prv_schedule_wakeup(time_t when) {
 }
 
 int alarm_manager_add_alarm(time_t when, bool is_timer, char* name, bool conversational) {
+  const time_t now = time(NULL);
+  const uint32_t duration_s = (is_timer && when > now) ? (uint32_t)(when - now) : 0;
+  return alarm_manager_add_alarm_with_duration(when, is_timer, name, conversational, duration_s);
+}
+
+int alarm_manager_add_alarm_with_duration(time_t when, bool is_timer, char* name, bool conversational,
+                                          uint32_t duration_s) {
   if (s_manager.pending_alarm_count >= MAX_ALARMS) {
     BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Not scheduling alarm because MAX_ALARMS (%d) was already reached.", MAX_ALARMS);
     return E_OUT_OF_RESOURCES;
@@ -118,6 +126,7 @@ int alarm_manager_add_alarm(time_t when, bool is_timer, char* name, bool convers
   alarm->is_timer = is_timer;
   alarm->wakeup_id = NO_WAKEUP_ID;
   alarm->live_key = 0;
+  alarm->duration_s = is_timer ? duration_s : 0;
   alarm->name = NULL;
   size_t name_len = 0;
   if (name) {
@@ -439,7 +448,9 @@ static void prv_load_alarms() {
   bool is_timers[MAX_ALARMS];
   char names[MAX_ALARMS][ALARM_NAME_SIZE];
   uint8_t live_keys[MAX_ALARMS];
+  uint32_t durations[MAX_ALARMS];
   memset(live_keys, 0, sizeof(live_keys));
+  memset(durations, 0, sizeof(durations));
 
   prv_read_times(times);
   persist_read_data(PERSIST_KEY_ALARM_WAKEUP_IDS, &wakeup_ids, sizeof(wakeup_ids));
@@ -447,6 +458,9 @@ static void prv_load_alarms() {
   persist_read_data(PERSIST_KEY_ALARM_NAMES, &names, sizeof(names));
   if (persist_exists(PERSIST_KEY_ALARM_LIVE_KEYS)) {
     persist_read_data(PERSIST_KEY_ALARM_LIVE_KEYS, &live_keys, sizeof(live_keys));
+  }
+  if (persist_exists(PERSIST_KEY_ALARM_DURATIONS)) {
+    persist_read_data(PERSIST_KEY_ALARM_DURATIONS, &durations, sizeof(durations));
   }
 
   s_manager.pending_alarms = bmalloc(sizeof(Alarm) * alarm_count);
@@ -468,6 +482,7 @@ static void prv_load_alarms() {
     alarm->wakeup_id = wakeup_ids[i];
     alarm->live_key = live_keys[i];
     alarm->is_timer = is_timers[i];
+    alarm->duration_s = is_timers[i] ? durations[i] : 0;
     size_t name_len = 0;
     while (name_len < ALARM_NAME_SIZE - 1 && names[i][name_len] != '\0') {
       ++name_len;
@@ -522,6 +537,7 @@ static void prv_save_alarms() {
     persist_delete(PERSIST_KEY_ALARM_IS_TIMERS);
     persist_delete(PERSIST_KEY_ALARM_NAMES);
     persist_delete(PERSIST_KEY_ALARM_LIVE_KEYS);
+    persist_delete(PERSIST_KEY_ALARM_DURATIONS);
     persist_delete(PERSIST_KEY_ALARM_COUNT_TWO);
     wakeup_cancel_all();
     prv_schedule_live_expiry();
@@ -532,6 +548,8 @@ static void prv_save_alarms() {
   bool is_timers[MAX_ALARMS];
   char names[MAX_ALARMS][ALARM_NAME_SIZE];
   uint8_t live_keys[MAX_ALARMS];
+  uint32_t durations[MAX_ALARMS];
+  memset(durations, 0, sizeof(durations));
   memset(times, 0, sizeof(times));
   memset(wakeup_ids, 0, sizeof(wakeup_ids));
   memset(is_timers, 0, sizeof(is_timers));
@@ -543,6 +561,7 @@ static void prv_save_alarms() {
     wakeup_ids[i] = alarm->wakeup_id;
     is_timers[i] = alarm->is_timer;
     live_keys[i] = alarm->live_key;
+    durations[i] = alarm->duration_s;
     if (alarm->name) {
       strncpy(names[i], alarm->name, ALARM_NAME_SIZE);
       names[i][ALARM_NAME_SIZE - 1] = '\0';
@@ -555,6 +574,7 @@ static void prv_save_alarms() {
   persist_write_data(PERSIST_KEY_ALARM_IS_TIMERS, &is_timers, sizeof(is_timers));
   persist_write_data(PERSIST_KEY_ALARM_NAMES, &names, sizeof(names));
   persist_write_data(PERSIST_KEY_ALARM_LIVE_KEYS, &live_keys, sizeof(live_keys));
+  persist_write_data(PERSIST_KEY_ALARM_DURATIONS, &durations, sizeof(durations));
   persist_write_int(PERSIST_KEY_ALARM_COUNT_TWO, s_manager.pending_alarm_count);
   BOBBY_LOG(APP_LOG_LEVEL_INFO, "Wrote %d alarms.", s_manager.pending_alarm_count);
   prv_schedule_live_expiry();
@@ -621,7 +641,7 @@ bool alarm_manager_maybe_alarm() {
     live_timer_cancel(s_finished_live_alarm.live_key);
 #endif
     alarm_window_push(s_finished_live_alarm.scheduled_time, s_finished_live_alarm.is_timer,
-                      s_finished_live_alarm.name, false);
+                      s_finished_live_alarm.name, s_finished_live_alarm.duration_s, false);
     if (s_finished_live_alarm.name) {
       free(s_finished_live_alarm.name);
       s_finished_live_alarm.name = NULL;
@@ -642,7 +662,7 @@ bool alarm_manager_maybe_alarm() {
     Alarm* alarm = &s_manager.pending_alarms[i];
     if (!alarm->live_key && alarm->wakeup_id == id) {
       BOBBY_LOG(APP_LOG_LEVEL_INFO, "alarm found! alarming...");
-      alarm_window_push(alarm->scheduled_time, alarm->is_timer, alarm->name, true);
+      alarm_window_push(alarm->scheduled_time, alarm->is_timer, alarm->name, alarm->duration_s, true);
       prv_remove_alarm(i);
       prv_save_alarms();
       return true;
@@ -802,7 +822,7 @@ static void prv_wakeup_handler(WakeupId wakeup_id, int32_t cookie) {
     BOBBY_LOG(APP_LOG_LEVEL_INFO, "comparing %d == %d", alarm->wakeup_id, wakeup_id);
     if (alarm->wakeup_id == wakeup_id) {
       BOBBY_LOG(APP_LOG_LEVEL_INFO, "alarm found! alarming...");
-      alarm_window_push(alarm->scheduled_time, alarm->is_timer, alarm->name, true);
+      alarm_window_push(alarm->scheduled_time, alarm->is_timer, alarm->name, alarm->duration_s, true);
       prv_remove_alarm(i);
       prv_save_alarms();
       break;

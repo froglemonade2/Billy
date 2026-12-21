@@ -237,6 +237,11 @@
           "type": "bitmap"
         },
         {
+          "file": "icons/action_bar_restart.png",
+          "name": "ACTION_BAR_RESTART",
+          "type": "bitmap"
+        },
+        {
           "file": "images/failed_pony.pdc",
           "name": "FAILED_PONY",
           "type": "raw"

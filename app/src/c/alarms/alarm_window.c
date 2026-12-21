@@ -33,6 +33,7 @@ typedef struct {
   time_t time;
   bool is_timer;
   bool vibrate;
+  uint32_t duration_s;
   char *name;
   TextLayer *title_layer;
   TextLayer *time_layer;
@@ -43,6 +44,7 @@ typedef struct {
   GDrawCommandSequence *draw_commands;
   GBitmap *icon_snooze;
   GBitmap *icon_x;
+  GBitmap *icon_restart;
   ActionBarLayer *action_bar;
   char time_content[20];
   SadVibeScore* vibes;
@@ -59,15 +61,17 @@ static void prv_tick_callback(struct tm *tick_time, TimeUnits units_changed, voi
 static void prv_click_config_provider(void *context);
 static void prv_handle_snooze(ClickRecognizerRef recognizer, void *context);
 static void prv_handle_dismiss(ClickRecognizerRef recognizer, void *context);
+static void prv_handle_restart(ClickRecognizerRef recognizer, void *context);
 static uint32_t prv_resource_id_for_setting(VibePatternSetting setting);
 static SadVibeScore *prv_load_vibe_score(bool is_timer);
 
-void alarm_window_push(time_t alarm_time, bool is_timer, char *name, bool vibrate) {
+void alarm_window_push(time_t alarm_time, bool is_timer, char *name, uint32_t duration_s, bool vibrate) {
   Window* window = bwindow_create();
   AlarmWindowData *data = bmalloc(sizeof(AlarmWindowData));
   data->time = alarm_time;
   data->is_timer = is_timer;
   data->vibrate = vibrate;
+  data->duration_s = is_timer ? duration_s : 0;
   data->timer = NULL;
   data->name = NULL;
   if (name) {
@@ -124,6 +128,11 @@ static void prv_window_load(Window *window) {
   data->action_bar = baction_bar_layer_create();
   action_bar_layer_set_icon(data->action_bar, BUTTON_ID_UP, data->icon_snooze);
   action_bar_layer_set_icon(data->action_bar, BUTTON_ID_DOWN, data->icon_x);
+  data->icon_restart = NULL;
+  if (data->duration_s > 0) {
+    data->icon_restart = bgbitmap_create_with_resource(RESOURCE_ID_ACTION_BAR_RESTART);
+    action_bar_layer_set_icon(data->action_bar, BUTTON_ID_SELECT, data->icon_restart);
+  }
   action_bar_layer_set_context(data->action_bar, window);
   action_bar_layer_set_click_config_provider(data->action_bar, prv_click_config_provider);
   action_bar_layer_add_to_window(data->action_bar, window);
@@ -144,6 +153,9 @@ static void prv_window_unload(Window *window) {
   action_bar_layer_destroy(data->action_bar);
   gbitmap_destroy(data->icon_snooze);
   gbitmap_destroy(data->icon_x);
+  if (data->icon_restart) {
+    gbitmap_destroy(data->icon_restart);
+  }
   gdraw_command_sequence_destroy(data->draw_commands);
   vector_sequence_layer_destroy(data->animation_layer);
   events_tick_timer_service_unsubscribe(data->tick_handle);
@@ -219,6 +231,7 @@ static void prv_tick_callback(struct tm *tick_time, TimeUnits units_changed, voi
 static void prv_click_config_provider(void *context) {
   window_single_click_subscribe(BUTTON_ID_UP, prv_handle_snooze);
   window_single_click_subscribe(BUTTON_ID_DOWN, prv_handle_dismiss);
+  window_single_click_subscribe(BUTTON_ID_SELECT, prv_handle_restart);
 }
 
 static void prv_handle_snooze(ClickRecognizerRef recognizer, void *context) {
@@ -226,7 +239,7 @@ static void prv_handle_snooze(ClickRecognizerRef recognizer, void *context) {
   AlarmWindowData* data = window_get_user_data(window);
   int result;
   if (data->is_timer) {
-    result = alarm_manager_add_alarm(time(NULL) + 60, true, data->name, false);
+    result = alarm_manager_add_alarm_with_duration(time(NULL) + 60, true, data->name, false, data->duration_s);
   } else {
     result = alarm_manager_add_alarm(time(NULL) + 600, false, data->name, false);
   }
@@ -242,6 +255,38 @@ static void prv_handle_snooze(ClickRecognizerRef recognizer, void *context) {
 
 static void prv_handle_dismiss(ClickRecognizerRef recognizer, void *context) {
   window_stack_pop(true);
+}
+
+static void prv_format_duration(char *buffer, size_t size, uint32_t seconds) {
+  const uint32_t hours = seconds / 3600;
+  const uint32_t minutes = (seconds % 3600) / 60;
+  const uint32_t secs = seconds % 60;
+  if (hours > 0) {
+    snprintf(buffer, size, "%d:%02d:%02d", (int)hours, (int)minutes, (int)secs);
+  } else {
+    snprintf(buffer, size, "%d:%02d", (int)minutes, (int)secs);
+  }
+}
+
+// Runs the timer again for as long as it was first set.
+static void prv_handle_restart(ClickRecognizerRef recognizer, void *context) {
+  Window *window = context;
+  AlarmWindowData* data = window_get_user_data(window);
+  if (data->duration_s == 0) {
+    return;
+  }
+  const int result = alarm_manager_add_alarm_with_duration(time(NULL) + data->duration_s, true, data->name,
+                                                           false, data->duration_s);
+  if (result == S_SUCCESS) {
+    char length[12];
+    prv_format_duration(length, sizeof(length), data->duration_s);
+    char text[40];
+    snprintf(text, sizeof(text), "Running again for %s", length);
+    result_window_push_bitmap("Restarted", text, bgbitmap_create_with_resource(RESOURCE_ID_SLEEPING_PONY), BRANDED_BACKGROUND_COLOUR);
+  } else {
+    result_window_push("Failed", "Couldn't restart the timer.", bgdraw_command_image_create_with_resource(RESOURCE_ID_FAILED_PONY), GColorSunsetOrange);
+  }
+  window_stack_remove(window, false);
 }
 
 static uint32_t prv_resource_id_for_setting(VibePatternSetting setting) {
