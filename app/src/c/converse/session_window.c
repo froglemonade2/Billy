@@ -59,7 +59,7 @@ struct SessionWindow {
   AppTimer *timeout_handle;
   int timeout;
   // Set when a timer or alarm went onto the timeline in a quick launch that times out: close
-  // Billy soon after, so its countdown shows in Timeline Peek on the watchface.
+  // Billy right away, so its countdown shows in Timeline Peek on the watchface.
   bool close_after_timer;
   char* starting_prompt;
   char* last_prompt_label;
@@ -83,10 +83,10 @@ static int16_t prv_content_height(const SessionWindow* sw);
 static void prv_scrolled_handler(ScrollLayer* scroll_layer, void* context);
 static void prv_refresh_timeout(SessionWindow* sw);
 static bool prv_entry_starts_live_timer(ConversationEntry *entry);
-static void prv_keep_open(SessionWindow *sw);
 
-// How long the confirmation stays up after a timer is set, before Billy closes.
-#define TIMER_SET_CLOSE_MS 4000
+// Billy closes as soon as a timer is set. The delay only lets the current event finish, so the
+// phone still gets its answer that the timer was set.
+#define TIMER_SET_CLOSE_MS 50
 static void prv_timed_out(void *ctx);
 static void prv_cancel_timeout(SessionWindow* sw);
 static void prv_action_menu_query(ActionMenu *action_menu, const ActionMenuItem *action, void *context);
@@ -525,7 +525,6 @@ static void prv_up_clicked(ClickRecognizerRef recognizer, void *context) {
   if (!sw) {
     return;
   }
-  prv_keep_open(sw);
   if (!prv_move_clarification_selection(sw, -1)) {
     scroll_layer_scroll_up_click_handler(recognizer, sw->scroll_layer);
   }
@@ -536,7 +535,6 @@ static void prv_down_clicked(ClickRecognizerRef recognizer, void *context) {
   if (!sw) {
     return;
   }
-  prv_keep_open(sw);
   if (!prv_move_clarification_selection(sw, 1)) {
     scroll_layer_scroll_down_click_handler(recognizer, sw->scroll_layer);
   }
@@ -547,7 +545,6 @@ static void prv_select_clicked(ClickRecognizerRef recognizer, void *context) {
   if (!sw) {
     return;
   }
-  prv_keep_open(sw);
   ConversationWidgetClarification *clarification = prv_active_clarification(sw);
   if (clarification) {
     const char *option = clarification->options[clarification->selected_index];
@@ -698,14 +695,6 @@ static bool prv_entry_starts_live_timer(ConversationEntry *entry) {
     }
     default:
       return false;
-  }
-}
-
-// A button press means the user is still using Billy: go back to the normal timeout.
-static void prv_keep_open(SessionWindow *sw) {
-  if (sw->close_after_timer) {
-    sw->close_after_timer = false;
-    prv_refresh_timeout(sw);
   }
 }
 
