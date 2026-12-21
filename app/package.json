@@ -19,6 +19,14 @@
       "configurable",
       "location"
     ],
+    "usesPermissions": [
+      {"name": "Internet", "parameters": {"domains": ["googleapis.com"]}, "reason": "To ask Gemini your questions", "required": true},
+      {"name": "Internet", "parameters": {"domains": ["open-meteo.com"]}, "reason": "To show the weather", "required": false},
+      {"name": "Internet", "parameters": {"domains": ["openstreetmap.org", "openstreetmap.de"]}, "reason": "To find places and show maps", "required": false},
+      {"name": "Internet", "parameters": {"domains": ["rebble.io"]}, "reason": "To set reminders on your timeline and send feedback", "required": false},
+      {"name": "Location", "reason": "To answer questions about where you are, like the weather", "required": false},
+      {"name": "Timeline", "reason": "To put reminders on your timeline", "required": false}
+    ],
     "targetPlatforms": [
       "emery",
       "gabbro"
