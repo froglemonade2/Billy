@@ -19,6 +19,7 @@
 
 #include <pebble.h>
 
-void alarm_window_push(time_t alarm_time, bool is_timer, char *name);
+// vibrate is false when the system's live timer popup already alerted the user.
+void alarm_window_push(time_t alarm_time, bool is_timer, char *name, bool vibrate);
 
 #endif

@@ -27,7 +27,8 @@
 
 struct Alarm {
   time_t scheduled_time;
-  WakeupId wakeup_id;
+  WakeupId wakeup_id; // NO_WAKEUP_ID while the alarm runs as a live timer.
+  uint8_t live_key;   // Live timer key, or 0 if the alarm uses a wakeup.
   char *name;
   bool is_timer; // what's the difference between an alarm and a timer? the user's intention.
 };
@@ -46,9 +47,32 @@ static void prv_remove_alarm(int to_remove);
 static void prv_handle_app_message_inbox_received(DictionaryIterator *iterator, void *context);
 static void prv_send_alarm_response(StatusCode response);
 static void prv_wakeup_handler(WakeupId wakeup_id, int32_t cookie);
+static bool prv_try_start_live(Alarm *alarm);
+static void prv_stop_alarm(Alarm *alarm);
+static void prv_promote_to_live();
 
 #define MAX_ALARMS 8
 #define ALARM_NAME_SIZE 32
+#define NO_WAKEUP_ID ((WakeupId)-1)
+
+// Alarms and timers both run as live timers when the firmware has them (SDK revision 122): the
+// timer sits on the timeline, ticks in Timeline Peek, and the system pops it up when it is due,
+// even if Billy is closed. "Open App" on the popup launches Billy with the timer's key, which
+// brings up Billy's alarm screen to snooze. An alarm more than a day away, or beyond the
+// firmware's per-app limit, falls back to a wakeup, and becomes a live timer once it fits.
+#if defined(LIVE_TIMER_MAX_PER_APP)
+#define BILLY_LIVE_TIMERS 1
+#else
+#define BILLY_LIVE_TIMERS 0
+#endif
+
+// An alarm the system already popped up, kept until we know whether the user opened Billy from it.
+static Alarm s_finished_live_alarm;
+static bool s_has_finished_live_alarm;
+
+// Drops live alarms from the list once the system has popped them up while Billy is open.
+static AppTimer *s_live_expiry_timer;
+static void prv_schedule_live_expiry();
 
 void alarm_manager_init() {
   wakeup_service_subscribe(prv_wakeup_handler);
@@ -56,15 +80,13 @@ void alarm_manager_init() {
   s_manager.pending_alarm_count = 0;
   s_manager.app_message_handle = events_app_message_register_inbox_received(prv_handle_app_message_inbox_received, NULL);
   prv_load_alarms();
+  prv_promote_to_live();
+  prv_schedule_live_expiry();
 }
 
-int alarm_manager_add_alarm(time_t when, bool is_timer, char* name, bool conversational) {
-  if (s_manager.pending_alarm_count >= MAX_ALARMS) {
-    BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Not scheduling alarm because MAX_ALARMS (%d) was already reached.", MAX_ALARMS);
-    return E_OUT_OF_RESOURCES;
-  }
+static int prv_schedule_wakeup(time_t when) {
   WakeupId id = wakeup_schedule(when, when, true);
-  BOBBY_LOG(APP_LOG_LEVEL_INFO, "wakeup_schedule(%d, %d, true) -> %d", when, when, id);
+  BOBBY_LOG(APP_LOG_LEVEL_INFO, "wakeup_schedule(%d, %d, true) -> %d", (int)when, (int)when, (int)id);
   if (id == E_RANGE) {
     BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Scheduling alarm failed: E_RANGE (there's another event already scheduled then)");
     return id;
@@ -78,13 +100,22 @@ int alarm_manager_add_alarm(time_t when, bool is_timer, char* name, bool convers
     return id;
   }
   if (id < 0) {
-    BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Scheduling alarm failed: %d (Pebble internal error)");
+    BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Scheduling alarm failed: %d (Pebble internal error)", (int)id);
     return id;
+  }
+  return id;
+}
+
+int alarm_manager_add_alarm(time_t when, bool is_timer, char* name, bool conversational) {
+  if (s_manager.pending_alarm_count >= MAX_ALARMS) {
+    BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Not scheduling alarm because MAX_ALARMS (%d) was already reached.", MAX_ALARMS);
+    return E_OUT_OF_RESOURCES;
   }
   Alarm* alarm = bmalloc(sizeof(Alarm));
   alarm->scheduled_time = when;
   alarm->is_timer = is_timer;
-  alarm->wakeup_id = id;
+  alarm->wakeup_id = NO_WAKEUP_ID;
+  alarm->live_key = 0;
   alarm->name = NULL;
   size_t name_len = 0;
   if (name) {
@@ -93,6 +124,18 @@ int alarm_manager_add_alarm(time_t when, bool is_timer, char* name, bool convers
       alarm->name = bmalloc(name_len + 1);
       strncpy(alarm->name, name, name_len + 1);
     }
+  }
+
+  if (!prv_try_start_live(alarm)) {
+    int id = prv_schedule_wakeup(when);
+    if (id < 0) {
+      if (alarm->name) {
+        free(alarm->name);
+      }
+      free(alarm);
+      return id;
+    }
+    alarm->wakeup_id = id;
   }
 
   if (conversational && conversation_manager_get_current()) {
@@ -168,6 +211,8 @@ int alarm_manager_cancel_alarm(time_t when, bool is_timer) {
     if (alarm->scheduled_time == when) {
       prv_remove_alarm(i);
       prv_save_alarms();
+      // A live timer key may have freed up for an alarm that waits on a wakeup.
+      prv_promote_to_live();
       return 0;
     }
   }
@@ -182,60 +227,279 @@ int alarm_manager_get_alarm_count() {
   return s_manager.pending_alarm_count;
 }
 
+#if BILLY_LIVE_TIMERS
+static LiveTimerStyle prv_live_style(bool is_timer) {
+  LiveTimerStyle style = LIVE_TIMER_STYLE_DEFAULT;
+  style.text_size = LiveTimerTextLarge;
+  if (is_timer) {
+    style.background_color = PBL_IF_COLOR_ELSE(GColorVividCerulean, GColorClear);
+    style.text_color = PBL_IF_COLOR_ELSE(GColorBlack, GColorClear);
+    style.digits = LiveTimerDigitsLarge;
+    style.vibe = LiveTimerVibeDouble;
+  } else {
+    style.background_color = PBL_IF_COLOR_ELSE(GColorOrange, GColorClear);
+    style.text_color = PBL_IF_COLOR_ELSE(GColorBlack, GColorClear);
+    style.digits = LiveTimerDigitsMedium;
+    style.vibe = LiveTimerVibeInsistent;
+  }
+#if defined(LIVE_TIMER_FINISH_TEXT_SIZE)
+  // The popup says "Timer done" unless told otherwise.
+  strncpy(style.finish_text, is_timer ? "Time's up!" : "Alarm!", sizeof(style.finish_text) - 1);
+#endif
+  return style;
+}
+
+static void prv_live_title(const Alarm *alarm, char *buffer, size_t size) {
+  if (alarm->name) {
+    strncpy(buffer, alarm->name, size);
+    buffer[size - 1] = '\0';
+  } else if (alarm->is_timer) {
+    strncpy(buffer, "Timer", size);
+  } else {
+    // An alarm counts down too, so name it by the time it goes off.
+    time_t when = alarm->scheduled_time;
+    char time_text[8];
+    strftime(time_text, sizeof(time_text), clock_is_24h_style() ? "%H:%M" : "%l:%M", localtime(&when));
+    char *start = time_text;
+    while (*start == ' ') {
+      ++start;
+    }
+    snprintf(buffer, size, "Alarm %s", start);
+  }
+}
+
+static uint8_t prv_free_live_key() {
+  for (uint8_t key = 1; key <= LIVE_TIMER_MAX_PER_APP; ++key) {
+    bool used = false;
+    for (int i = 0; i < s_manager.pending_alarm_count; ++i) {
+      if (s_manager.pending_alarms[i].live_key == key) {
+        used = true;
+        break;
+      }
+    }
+    if (!used) {
+      return key;
+    }
+  }
+  return 0;
+}
+#endif
+
+// Runs the alarm as a live timer if the firmware has them, it is due within a day and a key is
+// free. Returns whether it now runs as one.
+static bool prv_try_start_live(Alarm *alarm) {
+#if BILLY_LIVE_TIMERS
+  const time_t now = time(NULL);
+  if (alarm->scheduled_time <= now || alarm->scheduled_time - now > LIVE_TIMER_MAX_DURATION_S) {
+    return false;
+  }
+  const uint8_t key = prv_free_live_key();
+  if (key == 0) {
+    return false;
+  }
+  char title[ALARM_NAME_SIZE + 8];
+  prv_live_title(alarm, title, sizeof(title));
+  const LiveTimerStyle style = prv_live_style(alarm->is_timer);
+  const status_t rv = live_timer_start(key, title, LiveTimerModeCountdown,
+                                       (uint32_t)(alarm->scheduled_time - now), &style);
+  BOBBY_LOG(APP_LOG_LEVEL_INFO, "live_timer_start(%d, %d s) -> %d", key, (int)(alarm->scheduled_time - now), (int)rv);
+  if (rv != S_SUCCESS) {
+    return false;
+  }
+  alarm->live_key = key;
+  alarm->wakeup_id = NO_WAKEUP_ID;
+  return true;
+#else
+  return false;
+#endif
+}
+
+static void prv_stop_alarm(Alarm *alarm) {
+#if BILLY_LIVE_TIMERS
+  if (alarm->live_key) {
+    live_timer_cancel(alarm->live_key);
+    return;
+  }
+#endif
+  wakeup_cancel(alarm->wakeup_id);
+}
+
+// Moves alarms that waited on a wakeup onto live timers once they are due within a day.
+static void prv_promote_to_live() {
+#if BILLY_LIVE_TIMERS
+  bool changed = false;
+  for (int i = 0; i < s_manager.pending_alarm_count; ++i) {
+    Alarm *alarm = &s_manager.pending_alarms[i];
+    if (alarm->live_key) {
+      continue;
+    }
+    const WakeupId wakeup_id = alarm->wakeup_id;
+    if (prv_try_start_live(alarm)) {
+      wakeup_cancel(wakeup_id);
+      changed = true;
+    }
+  }
+  if (changed) {
+    prv_save_alarms();
+  }
+#endif
+}
+
+static void prv_live_expiry_callback(void *context) {
+  s_live_expiry_timer = NULL;
+  const time_t now = time(NULL);
+  bool changed = false;
+  for (int i = s_manager.pending_alarm_count - 1; i >= 0; --i) {
+    Alarm *alarm = &s_manager.pending_alarms[i];
+    if (alarm->live_key && alarm->scheduled_time <= now) {
+      prv_remove_alarm(i);
+      changed = true;
+    }
+  }
+  if (changed) {
+    prv_save_alarms();
+    prv_promote_to_live();
+  }
+  prv_schedule_live_expiry();
+}
+
+static void prv_schedule_live_expiry() {
+#if BILLY_LIVE_TIMERS
+  if (s_live_expiry_timer) {
+    app_timer_cancel(s_live_expiry_timer);
+    s_live_expiry_timer = NULL;
+  }
+  const time_t now = time(NULL);
+  for (int i = 0; i < s_manager.pending_alarm_count; ++i) {
+    Alarm *alarm = &s_manager.pending_alarms[i];
+    if (alarm->live_key) {
+      // The list is sorted by time, so this is the next one due.
+      const time_t wait_s = alarm->scheduled_time > now ? alarm->scheduled_time - now : 0;
+      s_live_expiry_timer = app_timer_register((uint32_t)(wait_s * 1000 + 500), prv_live_expiry_callback, NULL);
+      return;
+    }
+  }
+#endif
+}
+
+static bool prv_alarm_still_pending(const Alarm *alarm) {
+#if BILLY_LIVE_TIMERS
+  if (alarm->live_key) {
+    // The system drops the timer once it has popped up, or when the user stops it from the timeline.
+    return live_timer_get_seconds(alarm->live_key) > 0;
+  }
+#endif
+  return wakeup_query(alarm->wakeup_id, NULL);
+}
+
+// Reads the saved alarm times, which are as wide as the time_t of the Billy that wrote them:
+// 32 bits before SDK revision 121, 64 bits after.
+static void prv_read_times(time_t *times) {
+  const int size = persist_get_size(PERSIST_KEY_ALARM_TIMES);
+  if (size == (int)(sizeof(int32_t) * MAX_ALARMS)) {
+    int32_t narrow[MAX_ALARMS];
+    persist_read_data(PERSIST_KEY_ALARM_TIMES, narrow, sizeof(narrow));
+    for (int i = 0; i < MAX_ALARMS; ++i) {
+      times[i] = narrow[i];
+    }
+  } else if (size == (int)(sizeof(int64_t) * MAX_ALARMS)) {
+    int64_t wide[MAX_ALARMS];
+    persist_read_data(PERSIST_KEY_ALARM_TIMES, wide, sizeof(wide));
+    for (int i = 0; i < MAX_ALARMS; ++i) {
+      times[i] = (time_t)wide[i];
+    }
+  } else {
+    memset(times, 0, sizeof(time_t) * MAX_ALARMS);
+  }
+}
+
 static void prv_load_alarms() {
   int alarm_count_one = persist_read_int(PERSIST_KEY_ALARM_COUNT_ONE);
   int alarm_count_two = persist_read_int(PERSIST_KEY_ALARM_COUNT_TWO);
   int alarm_count = alarm_count_one < alarm_count_two ? alarm_count_one : alarm_count_two;
-  
-  if (alarm_count == 0) {
+  if (alarm_count > MAX_ALARMS) {
+    alarm_count = MAX_ALARMS;
+  }
+
+  if (alarm_count <= 0) {
     BOBBY_LOG(APP_LOG_LEVEL_INFO, "No alarms known. Deleting all alarms to ensure consistency.");
     wakeup_cancel_all();
     return;
   }
-  
+
   time_t times[MAX_ALARMS];
   WakeupId wakeup_ids[MAX_ALARMS];
   bool is_timers[MAX_ALARMS];
   char names[MAX_ALARMS][ALARM_NAME_SIZE];
-  
-  persist_read_data(PERSIST_KEY_ALARM_TIMES, &times, sizeof(times));
+  uint8_t live_keys[MAX_ALARMS];
+  memset(live_keys, 0, sizeof(live_keys));
+
+  prv_read_times(times);
   persist_read_data(PERSIST_KEY_ALARM_WAKEUP_IDS, &wakeup_ids, sizeof(wakeup_ids));
   persist_read_data(PERSIST_KEY_ALARM_IS_TIMERS, &is_timers, sizeof(is_timers));
   persist_read_data(PERSIST_KEY_ALARM_NAMES, &names, sizeof(names));
-  
+  if (persist_exists(PERSIST_KEY_ALARM_LIVE_KEYS)) {
+    persist_read_data(PERSIST_KEY_ALARM_LIVE_KEYS, &live_keys, sizeof(live_keys));
+  }
+
   s_manager.pending_alarms = bmalloc(sizeof(Alarm) * alarm_count);
   s_manager.pending_alarm_count = alarm_count;
-  
+
   bool did_drop_entries = false;
-  
+
   WakeupId launch_id = 0;
   int32_t launch_cookie = 0;
   bool launched_for_wakeup = wakeup_get_launch_event(&launch_id, &launch_cookie);
-  
+  // "Open App" on a live timer's popup launches us with the timer's key.
+  const uint32_t launch_live_key =
+      (launch_reason() == APP_LAUNCH_TIMELINE_ACTION) ? launch_get_args() : 0;
+
   int j = 0;
   for (int i = 0; i < alarm_count; ++i) {
-    if (!wakeup_query(wakeup_ids[i], NULL) && (!launched_for_wakeup || launch_id != wakeup_ids[i])) {
-      BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Alarm %d (scheduled for %d) no longer exists; dropping.", wakeup_ids[i], times[i]);
-      did_drop_entries = true;
-      continue;
-    }
-    Alarm* alarm = &s_manager.pending_alarms[j++];
+    Alarm* alarm = &s_manager.pending_alarms[j];
     alarm->scheduled_time = times[i];
     alarm->wakeup_id = wakeup_ids[i];
+    alarm->live_key = live_keys[i];
     alarm->is_timer = is_timers[i];
-    size_t name_len = strlen(names[i]);
-    if (name_len >= ALARM_NAME_SIZE) {
-      name_len = ALARM_NAME_SIZE - 1;
+    size_t name_len = 0;
+    while (name_len < ALARM_NAME_SIZE - 1 && names[i][name_len] != '\0') {
+      ++name_len;
     }
     if (name_len == 0) {
       alarm->name = NULL;
     } else {
       alarm->name = bmalloc(name_len + 1);
-      strncpy(alarm->name, names[i], name_len + 1);
+      memcpy(alarm->name, names[i], name_len);
+      alarm->name[name_len] = '\0';
     }
+
+    const bool is_launch_alarm = alarm->live_key ? (launch_live_key == alarm->live_key)
+                                                 : (launched_for_wakeup && launch_id == alarm->wakeup_id);
+    if (!prv_alarm_still_pending(alarm) && !is_launch_alarm) {
+      BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Alarm (key %d, wakeup %d, at %d) no longer exists; dropping.",
+                alarm->live_key, (int)alarm->wakeup_id, (int)alarm->scheduled_time);
+      did_drop_entries = true;
+      if (alarm->name) {
+        free(alarm->name);
+      }
+      continue;
+    }
+    if (alarm->live_key && is_launch_alarm && alarm->scheduled_time <= time(NULL) + 1) {
+      // The system already popped this one up and the user opened Billy from it: hand it to
+      // alarm_manager_maybe_alarm() so they can snooze it.
+      s_finished_live_alarm = *alarm;
+      s_has_finished_live_alarm = true;
+      did_drop_entries = true;
+      continue;
+    }
+    ++j;
   }
   s_manager.pending_alarm_count = j;
-  
+  if (j == 0) {
+    free(s_manager.pending_alarms);
+    s_manager.pending_alarms = NULL;
+  }
+
   if (did_drop_entries) {
     BOBBY_LOG(APP_LOG_LEVEL_INFO, "Updating saved data after dropping entries.");
     prv_save_alarms();
@@ -250,39 +514,48 @@ static void prv_save_alarms() {
     persist_delete(PERSIST_KEY_ALARM_WAKEUP_IDS);
     persist_delete(PERSIST_KEY_ALARM_IS_TIMERS);
     persist_delete(PERSIST_KEY_ALARM_NAMES);
+    persist_delete(PERSIST_KEY_ALARM_LIVE_KEYS);
     persist_delete(PERSIST_KEY_ALARM_COUNT_TWO);
     wakeup_cancel_all();
+    prv_schedule_live_expiry();
+    return;
   }
   time_t times[MAX_ALARMS];
   WakeupId wakeup_ids[MAX_ALARMS];
   bool is_timers[MAX_ALARMS];
   char names[MAX_ALARMS][ALARM_NAME_SIZE];
+  uint8_t live_keys[MAX_ALARMS];
+  memset(times, 0, sizeof(times));
+  memset(wakeup_ids, 0, sizeof(wakeup_ids));
+  memset(is_timers, 0, sizeof(is_timers));
   memset(names, 0, sizeof(names));
+  memset(live_keys, 0, sizeof(live_keys));
   for (int i = 0; i < s_manager.pending_alarm_count; ++i) {
     Alarm* alarm = &s_manager.pending_alarms[i];
     times[i] = alarm->scheduled_time;
     wakeup_ids[i] = alarm->wakeup_id;
     is_timers[i] = alarm->is_timer;
+    live_keys[i] = alarm->live_key;
     if (alarm->name) {
       strncpy(names[i], alarm->name, ALARM_NAME_SIZE);
       names[i][ALARM_NAME_SIZE - 1] = '\0';
-    } else {
-      names[i][0] = '\0';
     }
   }
-  
+
   persist_write_int(PERSIST_KEY_ALARM_COUNT_ONE, s_manager.pending_alarm_count);
   persist_write_data(PERSIST_KEY_ALARM_TIMES, &times, sizeof(times));
   persist_write_data(PERSIST_KEY_ALARM_WAKEUP_IDS, &wakeup_ids, sizeof(wakeup_ids));
   persist_write_data(PERSIST_KEY_ALARM_IS_TIMERS, &is_timers, sizeof(is_timers));
   persist_write_data(PERSIST_KEY_ALARM_NAMES, &names, sizeof(names));
+  persist_write_data(PERSIST_KEY_ALARM_LIVE_KEYS, &live_keys, sizeof(live_keys));
   persist_write_int(PERSIST_KEY_ALARM_COUNT_TWO, s_manager.pending_alarm_count);
   BOBBY_LOG(APP_LOG_LEVEL_INFO, "Wrote %d alarms.", s_manager.pending_alarm_count);
+  prv_schedule_live_expiry();
 }
 
 static void prv_remove_alarm(int to_remove) {
   Alarm* alarm = &s_manager.pending_alarms[to_remove];
-  wakeup_cancel(alarm->wakeup_id);
+  prv_stop_alarm(alarm);
 
   // We don't want to add an entry for deleting something that is in the present or past.
   // Practically, this prevents us from adding entries when an alarm is dismissed during an active conversation.
@@ -331,6 +604,18 @@ static void prv_remove_alarm(int to_remove) {
 }
 
 bool alarm_manager_maybe_alarm() {
+  if (s_has_finished_live_alarm) {
+    // Opened from a live timer's popup, which already vibrated: show the snooze screen quietly.
+    s_has_finished_live_alarm = false;
+    BOBBY_LOG(APP_LOG_LEVEL_INFO, "Opened from live timer %d's popup.", s_finished_live_alarm.live_key);
+    alarm_window_push(s_finished_live_alarm.scheduled_time, s_finished_live_alarm.is_timer,
+                      s_finished_live_alarm.name, false);
+    if (s_finished_live_alarm.name) {
+      free(s_finished_live_alarm.name);
+      s_finished_live_alarm.name = NULL;
+    }
+    return true;
+  }
   if (launch_reason() != APP_LAUNCH_WAKEUP) {
     BOBBY_LOG(APP_LOG_LEVEL_DEBUG, "Not launched by APP_LAUNCH_WAKEUP");
     return false;
@@ -341,14 +626,13 @@ bool alarm_manager_maybe_alarm() {
   if (!wakeup_get_launch_event(&id, &cookie)) {
     return false;
   }
-  BOBBY_LOG(APP_LOG_LEVEL_INFO, "WakeupId: %d, cookie: %d", id, cookie);
   for (int i = 0; i < s_manager.pending_alarm_count; ++i) {
     Alarm* alarm = &s_manager.pending_alarms[i];
-    BOBBY_LOG(APP_LOG_LEVEL_INFO, "comparing %d == %d", alarm->wakeup_id, id);
-    if (alarm->wakeup_id == id) {
+    if (!alarm->live_key && alarm->wakeup_id == id) {
       BOBBY_LOG(APP_LOG_LEVEL_INFO, "alarm found! alarming...");
-      alarm_window_push(alarm->scheduled_time, alarm->is_timer, alarm->name);
+      alarm_window_push(alarm->scheduled_time, alarm->is_timer, alarm->name, true);
       prv_remove_alarm(i);
+      prv_save_alarms();
       return true;
     }
   }
@@ -390,9 +674,9 @@ static void prv_handle_set_alarm_request(DictionaryIterator *iterator, void *con
   StatusCode result = alarm_manager_add_alarm(alarm_time, is_timer, name, true);
   prv_send_alarm_response(result);
   if (result == S_SUCCESS) {
-    BOBBY_LOG(APP_LOG_LEVEL_INFO, "Set alarm for %d (is timer: %d)", alarm_time, is_timer);
+    BOBBY_LOG(APP_LOG_LEVEL_INFO, "Set alarm for %d (is timer: %d)", (int)alarm_time, is_timer);
   } else {
-    BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Setting alarm for %d failed: %d", alarm_time, result);
+    BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Setting alarm for %d failed: %d", (int)alarm_time, result);
   }
 }
 
@@ -409,12 +693,12 @@ static void prv_handle_get_alarm_request(int16_t is_timer, void* context) {
     Alarm* alarm = &s_manager.pending_alarms[i];
     if (alarm->is_timer == is_timer) {
       ++write_index;
-      dict_write_int32(iter, MESSAGE_KEY_GET_ALARM_RESULT + write_index, alarm->scheduled_time);
+      dict_write_int32(iter, MESSAGE_KEY_GET_ALARM_RESULT + write_index, (int32_t)alarm->scheduled_time);
       dict_write_cstring(iter, MESSAGE_KEY_GET_ALARM_NAME + write_index, alarm->name);
     }
   }
   dict_write_int16(iter, MESSAGE_KEY_GET_ALARM_RESULT, write_index);
-  dict_write_int32(iter, MESSAGE_KEY_CURRENT_TIME, time(NULL));
+  dict_write_int32(iter, MESSAGE_KEY_CURRENT_TIME, (int32_t)time(NULL));
   result = app_message_outbox_send();
   if (result != APP_MSG_OK) {
     BOBBY_LOG(APP_LOG_LEVEL_WARNING, "Sending alarm list to phone failed: %d.", result);
@@ -441,6 +725,8 @@ static void prv_handle_cancel_alarm_request(DictionaryIterator* iterator, void* 
     Alarm* alarm = &s_manager.pending_alarms[i];
     if (alarm->is_timer == is_timer) {
       prv_remove_alarm(i);
+      prv_save_alarms();
+      prv_promote_to_live();
       // TODO: we should probably tell it which alarm we removed...
       prv_send_alarm_response(S_SUCCESS);
       return;
@@ -489,8 +775,9 @@ static void prv_wakeup_handler(WakeupId wakeup_id, int32_t cookie) {
     BOBBY_LOG(APP_LOG_LEVEL_INFO, "comparing %d == %d", alarm->wakeup_id, wakeup_id);
     if (alarm->wakeup_id == wakeup_id) {
       BOBBY_LOG(APP_LOG_LEVEL_INFO, "alarm found! alarming...");
-      alarm_window_push(alarm->scheduled_time, alarm->is_timer, alarm->name);
+      alarm_window_push(alarm->scheduled_time, alarm->is_timer, alarm->name, true);
       prv_remove_alarm(i);
+      prv_save_alarms();
       break;
     }
   }

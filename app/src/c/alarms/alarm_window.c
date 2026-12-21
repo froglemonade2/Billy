@@ -32,6 +32,7 @@
 typedef struct {
   time_t time;
   bool is_timer;
+  bool vibrate;
   char *name;
   TextLayer *title_layer;
   TextLayer *time_layer;
@@ -61,11 +62,12 @@ static void prv_handle_dismiss(ClickRecognizerRef recognizer, void *context);
 static uint32_t prv_resource_id_for_setting(VibePatternSetting setting);
 static SadVibeScore *prv_load_vibe_score(bool is_timer);
 
-void alarm_window_push(time_t alarm_time, bool is_timer, char *name) {
+void alarm_window_push(time_t alarm_time, bool is_timer, char *name, bool vibrate) {
   Window* window = bwindow_create();
   AlarmWindowData *data = bmalloc(sizeof(AlarmWindowData));
   data->time = alarm_time;
   data->is_timer = is_timer;
+  data->vibrate = vibrate;
   data->timer = NULL;
   data->name = NULL;
   if (name) {
@@ -156,7 +158,9 @@ static void prv_window_unload(Window *window) {
 static void prv_window_appear(Window *window) {
   AlarmWindowData* data = window_get_user_data(window);
   light_enable_interaction();
-  prv_do_vibe(window);
+  if (data->vibrate) {
+    prv_do_vibe(window);
+  }
   vector_sequence_layer_play(data->animation_layer);
 }
 
