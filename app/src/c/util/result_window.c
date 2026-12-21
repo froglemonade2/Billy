@@ -112,7 +112,7 @@ static void prv_window_load(Window* window) {
   text_layer_set_text_alignment(data->title_layer, GTextAlignmentCenter);
   layer_add_child(root_layer, text_layer_get_layer(data->title_layer));
 
-  data->text_layer = btext_layer_create(GRect(0, 50, bounds.size.w, bounds.size.h - 105));
+  data->text_layer = btext_layer_create(GRect(ROUND_TEXT_INSET, 50, bounds.size.w - ROUND_TEXT_INSET * 2, bounds.size.h - 105));
   text_layer_set_background_color(data->text_layer, GColorClear);
   text_layer_set_text_alignment(data->text_layer, GTextAlignmentCenter);
   text_layer_set_font(data->text_layer, fonts->text_font);

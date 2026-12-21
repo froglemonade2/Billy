@@ -26,4 +26,11 @@
 void bobby_status_bar_config(StatusBarLayer *status_bar);
 void bobby_status_bar_result_pane_config(StatusBarLayer *status_bar);
 
+// Room kept clear of the left and right edges of a round screen, for long text.
+#if defined(PBL_ROUND)
+#define ROUND_TEXT_INSET 26
+#else
+#define ROUND_TEXT_INSET 0
+#endif
+
 #endif //COLOURS_H

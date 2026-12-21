@@ -93,6 +93,13 @@ static void prv_window_load(Window *window) {
   // RootWindow* root_window = (RootWindow*)window_get_user_data(window);
 }
 
+#if defined(PBL_ROUND)
+#define ROUND_TIME_TOP 16
+#define ROUND_HORSE_INSET_LEFT 34
+#define ROUND_HORSE_INSET_RIGHT 4
+#define ROUND_HORSE_INSET_BOTTOM 28
+#endif
+
 static void prv_window_appear(Window* window) {
   size_t heap_size = heap_bytes_free();
   RootWindow* rw = window_get_user_data(window);
@@ -113,7 +120,21 @@ static void prv_window_appear(Window* window) {
 #else
   uint16_t time_height = 40;
 #endif
-  rw->time_layer = btext_layer_create(GRect(0, 5, bounds.size.w - ACTION_BAR_WIDTH, time_height));
+#if defined(PBL_ROUND)
+  // Round screens: keep everything inside the circle, with the clock centered on the screen.
+  const GRect time_frame = GRect(0, ROUND_TIME_TOP, bounds.size.w, time_height);
+  const GRect horse_frame = GRect(ROUND_HORSE_INSET_LEFT, ROUND_TIME_TOP + time_height + 8,
+                                  bounds.size.w - ACTION_BAR_WIDTH - ROUND_HORSE_INSET_LEFT - ROUND_HORSE_INSET_RIGHT,
+                                  bounds.size.h - ROUND_TIME_TOP - time_height - 8 - ROUND_HORSE_INSET_BOTTOM);
+  const GRect version_frame = GRect(0, bounds.size.h - 26, bounds.size.w, 18);
+  const GTextAlignment version_alignment = GTextAlignmentCenter;
+#else
+  const GRect time_frame = GRect(0, 5, bounds.size.w - ACTION_BAR_WIDTH, time_height);
+  const GRect horse_frame = GRect(0, time_height + 16, bounds.size.w - ACTION_BAR_WIDTH, bounds.size.h - time_height - 16);
+  const GRect version_frame = GRect(0, bounds.size.h - 18, bounds.size.w - ACTION_BAR_WIDTH - 4, 18);
+  const GTextAlignment version_alignment = GTextAlignmentRight;
+#endif
+  rw->time_layer = btext_layer_create(time_frame);
   text_layer_set_text_alignment(rw->time_layer, GTextAlignmentCenter);
 #if PBL_DISPLAY_WIDTH >= 200
   text_layer_set_font(rw->time_layer, fonts_get_system_font(FONT_KEY_LECO_42_NUMBERS));
@@ -123,7 +144,7 @@ static void prv_window_appear(Window* window) {
   text_layer_set_text(rw->time_layer, "12:34");
   text_layer_set_background_color(rw->time_layer, GColorClear);
   layer_add_child(window_get_root_layer(rw->window), (Layer *)rw->time_layer);
-  rw->talking_horse_layer = talking_horse_layer_create(GRect(0, time_height + 16, bounds.size.w - ACTION_BAR_WIDTH, bounds.size.h - time_height - 16));
+  rw->talking_horse_layer = talking_horse_layer_create(horse_frame);
   layer_add_child(window_get_root_layer(rw->window), (Layer *)rw->talking_horse_layer);
   rw->talking_horse_overridden = false;
   if (version_is_updated() || rand() < RAND_MAX / 10) {
@@ -134,9 +155,9 @@ static void prv_window_appear(Window* window) {
   VersionInfo version_info = version_get_current();
   snprintf(rw->version_string, sizeof(rw->version_string), "v%d.%d", version_info.major, version_info.minor);
   rw->version_string[sizeof(rw->version_string) - 1] = '\0';
-  rw->version_layer = btext_layer_create(GRect(0, bounds.size.h - 18, bounds.size.w - ACTION_BAR_WIDTH - 4, 18));
+  rw->version_layer = btext_layer_create(version_frame);
   text_layer_set_font(rw->version_layer, fonts_get_system_font(FONT_KEY_GOTHIC_14));
-  text_layer_set_text_alignment(rw->version_layer, GTextAlignmentRight);
+  text_layer_set_text_alignment(rw->version_layer, version_alignment);
   text_layer_set_background_color(rw->version_layer, GColorClear);
   text_layer_set_text(rw->version_layer, rw->version_string);
   layer_add_child(window_get_root_layer(rw->window), (Layer *)rw->version_layer);
