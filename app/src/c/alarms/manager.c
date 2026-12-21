@@ -69,6 +69,8 @@ static void prv_promote_to_live();
 // An alarm the system already popped up, kept until we know whether the user opened Billy from it.
 static Alarm s_finished_live_alarm;
 static bool s_has_finished_live_alarm;
+// The alarm that last became a live timer, which may not be in the list yet while it is added.
+static time_t s_last_live_time;
 
 // Drops live alarms from the list once the system has popped them up while Billy is open.
 static AppTimer *s_live_expiry_timer;
@@ -308,6 +310,7 @@ static bool prv_try_start_live(Alarm *alarm) {
   }
   alarm->live_key = key;
   alarm->wakeup_id = NO_WAKEUP_ID;
+  s_last_live_time = alarm->scheduled_time;
   return true;
 #else
   return false;
@@ -634,6 +637,21 @@ bool alarm_manager_maybe_alarm() {
       prv_remove_alarm(i);
       prv_save_alarms();
       return true;
+    }
+  }
+  return false;
+}
+
+bool alarm_manager_alarm_is_live(time_t when) {
+  if (when == 0) {
+    return false;
+  }
+  if (when == s_last_live_time) {
+    return true;
+  }
+  for (int i = 0; i < s_manager.pending_alarm_count; ++i) {
+    if (s_manager.pending_alarms[i].scheduled_time == when) {
+      return s_manager.pending_alarms[i].live_key != 0;
     }
   }
   return false;

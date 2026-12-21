@@ -28,6 +28,8 @@ int alarm_manager_cancel_alarm(time_t when, bool is_timer);
 int alarm_manager_get_alarm_count();
 Alarm* alarm_manager_get_alarm(int index);
 bool alarm_manager_maybe_alarm();
+// Whether the alarm or timer due at this time runs as a live timer, shown in Timeline Peek.
+bool alarm_manager_alarm_is_live(time_t when);
 
 time_t alarm_get_time(Alarm* alarm);
 bool alarm_is_timer(Alarm* alarm);

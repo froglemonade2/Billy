@@ -28,6 +28,7 @@
 #include "../util/memory/sdk.h"
 #include "../vibes/haptic_feedback.h"
 #include "../features.h"
+#include "../alarms/manager.h"
 
 #include <pebble.h>
 
@@ -57,6 +58,9 @@ struct SessionWindow {
   time_t query_time;
   AppTimer *timeout_handle;
   int timeout;
+  // Set when a timer or alarm went onto the timeline in a quick launch that times out: close
+  // Billy soon after, so its countdown shows in Timeline Peek on the watchface.
+  bool close_after_timer;
   char* starting_prompt;
   char* last_prompt_label;
 };
@@ -78,6 +82,11 @@ static void prv_update_thinking_layer(SessionWindow* sw);
 static int16_t prv_content_height(const SessionWindow* sw);
 static void prv_scrolled_handler(ScrollLayer* scroll_layer, void* context);
 static void prv_refresh_timeout(SessionWindow* sw);
+static bool prv_entry_starts_live_timer(ConversationEntry *entry);
+static void prv_keep_open(SessionWindow *sw);
+
+// How long the confirmation stays up after a timer is set, before Billy closes.
+#define TIMER_SET_CLOSE_MS 4000
 static void prv_timed_out(void *ctx);
 static void prv_cancel_timeout(SessionWindow* sw);
 static void prv_action_menu_query(ActionMenu *action_menu, const ActionMenuItem *action, void *context);
@@ -394,8 +403,9 @@ static void prv_conversation_manager_handler(bool entry_added, void* context) {
       // nothing to do here.
       break;
   }
-  if (entry_type == EntryTypeResponse || entry_type == EntryTypeWidget || entry_type == EntryTypeAction) {
-
+  if (sw->timeout != 0 && prv_entry_starts_live_timer(entry)) {
+    sw->close_after_timer = true;
+    prv_refresh_timeout(sw);
   }
   // For now, whenever we add a new entry, we want to scroll to the top of it.
 //  scroll_layer_set_content_offset(sw->scroll_layer, GPoint(0, layer_get_frame(layer).origin.y), true);
@@ -515,6 +525,7 @@ static void prv_up_clicked(ClickRecognizerRef recognizer, void *context) {
   if (!sw) {
     return;
   }
+  prv_keep_open(sw);
   if (!prv_move_clarification_selection(sw, -1)) {
     scroll_layer_scroll_up_click_handler(recognizer, sw->scroll_layer);
   }
@@ -525,6 +536,7 @@ static void prv_down_clicked(ClickRecognizerRef recognizer, void *context) {
   if (!sw) {
     return;
   }
+  prv_keep_open(sw);
   if (!prv_move_clarification_selection(sw, 1)) {
     scroll_layer_scroll_down_click_handler(recognizer, sw->scroll_layer);
   }
@@ -535,6 +547,7 @@ static void prv_select_clicked(ClickRecognizerRef recognizer, void *context) {
   if (!sw) {
     return;
   }
+  prv_keep_open(sw);
   ConversationWidgetClarification *clarification = prv_active_clarification(sw);
   if (clarification) {
     const char *option = clarification->options[clarification->selected_index];
@@ -666,7 +679,34 @@ static void prv_refresh_timeout(SessionWindow* sw) {
     app_timer_cancel(sw->timeout_handle);
   }
   BOBBY_LOG(APP_LOG_LEVEL_DEBUG, "Refreshed timeout");
-  sw->timeout_handle = app_timer_register(sw->timeout, prv_timed_out, sw);
+  sw->timeout_handle = app_timer_register(sw->close_after_timer ? TIMER_SET_CLOSE_MS : sw->timeout,
+                                          prv_timed_out, sw);
+}
+
+static bool prv_entry_starts_live_timer(ConversationEntry *entry) {
+  switch (conversation_entry_get_type(entry)) {
+    case EntryTypeWidget: {
+      ConversationWidget *widget = conversation_entry_get_widget(entry);
+      return widget && widget->type == ConversationWidgetTypeTimer &&
+             alarm_manager_alarm_is_live(widget->widget.timer.target_time);
+    }
+    case EntryTypeAction: {
+      ConversationAction *action = conversation_entry_get_action(entry);
+      return action && action->type == ConversationActionTypeSetAlarm &&
+             !action->action.set_alarm.deleted &&
+             alarm_manager_alarm_is_live(action->action.set_alarm.time);
+    }
+    default:
+      return false;
+  }
+}
+
+// A button press means the user is still using Billy: go back to the normal timeout.
+static void prv_keep_open(SessionWindow *sw) {
+  if (sw->close_after_timer) {
+    sw->close_after_timer = false;
+    prv_refresh_timeout(sw);
+  }
 }
 
 static void prv_cancel_timeout(SessionWindow* sw) {
@@ -678,7 +718,14 @@ static void prv_cancel_timeout(SessionWindow* sw) {
 }
 
 static void prv_timed_out(void *ctx) {
+  SessionWindow *sw = ctx;
+  sw->timeout_handle = NULL;
   BOBBY_LOG(APP_LOG_LEVEL_DEBUG, "Timed out");
+  if (sw->close_after_timer) {
+    // Leave Billy for the watchface, where the new timer counts down in Timeline Peek.
+    window_stack_pop_all(true);
+    return;
+  }
   window_stack_pop(true);
 }
 
