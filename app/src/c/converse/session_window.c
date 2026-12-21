@@ -34,7 +34,15 @@
 
 #include "report_window.h"
 
+#if defined(PBL_ROUND)
+// Room above the first and below the last entry, so they can scroll into the wide middle of a
+// round screen.
+#define PADDING 40
+#define TOP_PADDING 20
+#else
 #define PADDING 5
+#define TOP_PADDING 0
+#endif
 #define CLARIFICATION_DICTATE_OPTION "Dictate..."
 
 struct SessionWindow {
@@ -85,7 +93,7 @@ static void prv_refresh_timeout(SessionWindow* sw);
 static bool prv_entry_starts_live_timer(ConversationEntry *entry);
 
 #if defined(PBL_ROUND)
-#define ROUND_CONTENT_INSET 26
+#define ROUND_CONTENT_INSET 32
 #endif
 
 // Billy closes as soon as a timer is set. The delay only lets the current event finish, so the
@@ -167,7 +175,7 @@ static void prv_window_load(Window *window) {
   bobby_status_bar_config(sw->status_layer);
   layer_add_child(root_layer, (Layer *)sw->status_layer);
 
-  sw->content_height = 0;
+  sw->content_height = TOP_PADDING;
   sw->last_prompt_end_offset = 0;
   sw->scroll_indicator_down = blayer_create(GRect(0, window_size.h - STATUS_BAR_LAYER_HEIGHT, window_size.w, STATUS_BAR_LAYER_HEIGHT));
 #if defined(PBL_ROUND)
