@@ -33,4 +33,15 @@ void bobby_status_bar_result_pane_config(StatusBarLayer *status_bar);
 #define ROUND_TEXT_INSET 0
 #endif
 
+// Gap between flowing text and the edge of a round screen.
+#define ROUND_FLOW_INSET 8
+
+// Frame of scrolling text: full width on round screens, where the text follows the screen's edge
+// (see formatted_text_layer_flow_in_scroll_layer), and inset by margin elsewhere.
+#if defined(PBL_ROUND)
+#define SCROLL_TEXT_FRAME(margin, y, width, height) GRect(0, (y), (width), (height))
+#else
+#define SCROLL_TEXT_FRAME(margin, y, width, height) GRect((margin), (y), (width) - 2 * (margin), (height))
+#endif
+
 #endif //COLOURS_H

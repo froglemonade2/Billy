@@ -107,10 +107,11 @@ static void prv_window_load(Window *window) {
   resource_load(blurb_handle, (uint8_t *)data->blurb, blurb_length);
   data->blurb[blurb_length] = '\0';
 
-  data->text_layer = formatted_text_layer_create(GRect(5 + ROUND_TEXT_INSET, 5, bounds.size.w - 10 - ROUND_TEXT_INSET * 2, 2000));
+  data->text_layer = formatted_text_layer_create(SCROLL_TEXT_FRAME(5, 5, bounds.size.w, 2000));
+  formatted_text_layer_flow_in_scroll_layer(data->text_layer, data->scroll_layer);
   formatted_text_layer_set_text(data->text_layer, data->blurb);
   GSize text_size = formatted_text_layer_get_content_size(data->text_layer);
-  layer_set_frame(formatted_text_layer_get_layer(data->text_layer), GRect(5 + ROUND_TEXT_INSET, 5, bounds.size.w - 10 - ROUND_TEXT_INSET * 2, text_size.h));
+  layer_set_frame(formatted_text_layer_get_layer(data->text_layer), SCROLL_TEXT_FRAME(5, 5, bounds.size.w, text_size.h));
   scroll_layer_add_child(data->scroll_layer, formatted_text_layer_get_layer(data->text_layer));
   scroll_layer_set_content_size(data->scroll_layer, GSize(bounds.size.w, text_size.h + 10));
 

@@ -17,6 +17,7 @@
 
 #include "formatted_text_layer.h"
 #include "fonts.h"
+#include "style.h"
 #include "memory/malloc.h"
 
 #include <pebble.h>
@@ -46,7 +47,28 @@ typedef struct {
   size_t largest_fragment_length;
   GTextAlignment alignment;
   int16_t total_height;
+  // Round screens: lines follow the screen's curve and never straddle a page of the scroll layer.
+  bool flow;
+  uint8_t flow_inset;
+  GPoint flow_origin; // Where the layer's top left is on screen before any scrolling.
+  GRect flow_page;    // The scroll layer's frame on screen, which pages are measured in.
 } FormattedTextLayerData;
+
+// Text attributes for a fragment that starts at vertical_offset in the layer, or NULL without flow.
+static GTextAttributes *prv_fragment_attributes(FormattedTextLayerData *data, int16_t vertical_offset) {
+  if (!data->flow) {
+    return NULL;
+  }
+  GTextAttributes *attributes = graphics_text_attributes_create();
+  if (!attributes) {
+    return NULL;
+  }
+  graphics_text_attributes_enable_screen_text_flow(attributes, data->flow_inset);
+  graphics_text_attributes_enable_paging(attributes,
+                                         GPoint(data->flow_origin.x, data->flow_origin.y + vertical_offset),
+                                         data->flow_page);
+  return attributes;
+}
 
 static void prv_layer_update(Layer *layer, GContext *ctx);
 static int prv_segment_upper_bound(const char* text);
@@ -137,7 +159,11 @@ static void prv_layer_update(Layer *layer, GContext *ctx) {
     GRect frame = GRect(0, fragment->vertical_offset, bounds.size.w, 10000);
     strncpy(buffer, fragment->text, fragment->text_length);
     buffer[fragment->text_length] = '\0';
-    graphics_draw_text(ctx, buffer, font_lookup[fragment->type], frame, GTextOverflowModeWordWrap, data->alignment, NULL);
+    GTextAttributes *attributes = prv_fragment_attributes(data, fragment->vertical_offset);
+    graphics_draw_text(ctx, buffer, font_lookup[fragment->type], frame, GTextOverflowModeWordWrap, data->alignment, attributes);
+    if (attributes) {
+      graphics_text_attributes_destroy(attributes);
+    }
   }
   free(buffer);
 }
@@ -224,7 +250,12 @@ static void prv_layout(FormattedTextLayer* layer) {
     }
     strncpy(buffer, fragment->text, fragment->text_length);
     buffer[fragment->text_length] = '\0';
-    GSize size = graphics_text_layout_get_content_size(buffer, font_lookup[fragment->type], sizing_frame, GTextOverflowModeWordWrap, data->alignment);
+    GTextAttributes *attributes = prv_fragment_attributes(data, y);
+    GSize size = graphics_text_layout_get_content_size_with_attributes(
+        buffer, font_lookup[fragment->type], sizing_frame, GTextOverflowModeWordWrap, data->alignment, attributes);
+    if (attributes) {
+      graphics_text_attributes_destroy(attributes);
+    }
     fragment->vertical_offset = y;
     y += size.h;
   }
@@ -259,4 +290,21 @@ GSize formatted_text_layer_get_content_size(FormattedTextLayer* layer) {
   GRect bounds = layer_get_bounds(layer);
   FormattedTextLayerData *data = layer_get_data(layer);
   return GSize(bounds.size.w, data->total_height);
+}
+
+void formatted_text_layer_flow_in_scroll_layer(FormattedTextLayer* layer, ScrollLayer *scroll_layer) {
+#if defined(PBL_ROUND)
+  FormattedTextLayerData *data = layer_get_data(layer);
+  // The scroll layer sits directly in the window, whose origin is the screen's.
+  const GRect page = layer_get_frame(scroll_layer_get_layer(scroll_layer));
+  const GRect frame = layer_get_frame(layer);
+  data->flow = true;
+  // Round screens read best centred.
+  data->alignment = GTextAlignmentCenter;
+  data->flow_inset = ROUND_FLOW_INSET;
+  data->flow_page = page;
+  data->flow_origin = GPoint(page.origin.x + frame.origin.x, page.origin.y + frame.origin.y);
+  scroll_layer_set_paging(scroll_layer, true);
+  prv_recalculate(layer);
+#endif
 }

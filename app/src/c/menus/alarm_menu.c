@@ -79,7 +79,7 @@ static void prv_window_load(Window* window) {
   data->sleeping_horse_image = NULL;
   data->sleeping_horse_layer = NULL;
   data->status_bar = bstatus_bar_layer_create();
-  data->empty_text_layer = btext_layer_create(GRect(10, 20, window_bounds.size.w - 20, window_bounds.size.h - 60));
+  data->empty_text_layer = btext_layer_create(GRect(10 + ROUND_TEXT_INSET, PBL_IF_ROUND_ELSE(50, 20), window_bounds.size.w - 20 - ROUND_TEXT_INSET * 2, window_bounds.size.h - PBL_IF_ROUND_ELSE(110, 60)));
   text_layer_set_text_color(data->empty_text_layer, gcolor_legible_over(ACCENT_COLOUR));
   text_layer_set_background_color(data->empty_text_layer, GColorClear);
   text_layer_set_font(data->empty_text_layer, fonts->title_font);

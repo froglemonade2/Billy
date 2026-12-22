@@ -74,7 +74,8 @@ static void prv_window_load(Window* window) {
   scroll_layer_set_click_config_onto_window(data->scroll_layer, window);
   layer_add_child(root_layer, scroll_layer_get_layer(data->scroll_layer));
 
-  data->text_layer = formatted_text_layer_create(GRect(5 + ROUND_TEXT_INSET, 0, window_bounds.size.w - 10 - ROUND_TEXT_INSET * 2, 10000));
+  data->text_layer = formatted_text_layer_create(SCROLL_TEXT_FRAME(5, 0, window_bounds.size.w, 10000));
+  formatted_text_layer_flow_in_scroll_layer(data->text_layer, data->scroll_layer);
   formatted_text_layer_set_text_alignment(data->text_layer, GTextAlignmentCenter);
   formatted_text_layer_set_text(data->text_layer, data->about_text);
   GSize text_size = formatted_text_layer_get_content_size(data->text_layer);

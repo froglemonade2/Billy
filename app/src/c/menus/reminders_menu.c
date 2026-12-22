@@ -87,7 +87,7 @@ static void prv_show_empty(Window *window) {
 
   // Create empty state text if not exists
   if (!data->empty_text_layer) {
-    data->empty_text_layer = btext_layer_create(GRect(10, 20, bounds.size.w - 20, bounds.size.h - 60));
+    data->empty_text_layer = btext_layer_create(GRect(10 + ROUND_TEXT_INSET, PBL_IF_ROUND_ELSE(50, 20), bounds.size.w - 20 - ROUND_TEXT_INSET * 2, bounds.size.h - PBL_IF_ROUND_ELSE(110, 60)));
     text_layer_set_text_color(data->empty_text_layer, gcolor_legible_over(ACCENT_COLOUR));
     text_layer_set_background_color(data->empty_text_layer, GColorClear);
     text_layer_set_font(data->empty_text_layer, fonts->title_font);

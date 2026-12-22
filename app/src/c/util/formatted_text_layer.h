@@ -29,3 +29,6 @@ void formatted_text_layer_set_subtitle_font(FormattedTextLayer* layer, GFont fon
 void formatted_text_layer_set_body_font(FormattedTextLayer* layer, GFont font);
 void formatted_text_layer_set_text_alignment(FormattedTextLayer* layer, GTextAlignment alignment);
 GSize formatted_text_layer_get_content_size(FormattedTextLayer* layer);
+// On round screens, makes the text follow the screen's edge and turns on paging for the scroll layer
+// it lives in. Call once the layer has its final position in the scroll layer. No-op on rectangles.
+void formatted_text_layer_flow_in_scroll_layer(FormattedTextLayer* layer, ScrollLayer *scroll_layer);

@@ -108,8 +108,9 @@ static void prv_window_load(Window *window) {
   data->title_layer = btext_layer_create(GRect(0, 0, window_bounds.size.w, 60));
   text_layer_set_text_alignment(data->title_layer, GTextAlignmentCenter);
   text_layer_set_font(data->title_layer, fonts->title_font);
-  data->text_layer = btext_layer_create(GRect(10 + ROUND_TEXT_INSET, 30, window_bounds.size.w - 20 - ROUND_TEXT_INSET * 2, window_bounds.size.h - 30));
+  data->text_layer = btext_layer_create(SCROLL_TEXT_FRAME(10, 30, window_bounds.size.w, window_bounds.size.h - 30));
   text_layer_set_font(data->text_layer, fonts->text_font);
+  text_layer_set_text_alignment(data->text_layer, PBL_IF_ROUND_ELSE(GTextAlignmentCenter, GTextAlignmentLeft));
   data->select_indicator_bitmap = bgbitmap_create_with_resource(RESOURCE_ID_BUTTON_INDICATOR);
   GRect select_indicator_size = gbitmap_get_bounds(data->select_indicator_bitmap);
   grect_align(&select_indicator_size, &window_bounds, GAlignRight, false);
@@ -198,13 +199,18 @@ static void prv_set_stage(Window* window, int stage) {
   GSize title_size = text_layer_get_content_size(data->title_layer);
   title_size.h += 10;
   text_layer_set_size(data->title_layer, GSize(window_size.w, title_size.h));
+  scroll_layer_set_content_offset(data->scroll_layer, GPoint(0, 0), false);
   text_layer_set_text(data->text_layer, data->current_text);
-  text_layer_set_size(data->text_layer, GSize(window_size.w - 20 - ROUND_TEXT_INSET * 2, 1000));
+  layer_set_frame(text_layer_get_layer(data->text_layer), SCROLL_TEXT_FRAME(10, title_size.h, window_size.w, 1000));
+#if defined(PBL_ROUND)
+  // Follow the round screen's edge, from where the text now starts.
+  text_layer_enable_screen_text_flow_and_paging(data->text_layer, ROUND_FLOW_INSET);
+  scroll_layer_set_paging(data->scroll_layer, true);
+#endif
   GSize text_size = text_layer_get_content_size(data->text_layer);
   text_size.h += 10;
-  layer_set_frame(text_layer_get_layer(data->text_layer), GRect(10 + ROUND_TEXT_INSET, title_size.h, window_size.w - 20 - ROUND_TEXT_INSET * 2, text_size.h));
+  layer_set_frame(text_layer_get_layer(data->text_layer), SCROLL_TEXT_FRAME(10, title_size.h, window_size.w, text_size.h));
   scroll_layer_set_content_size(data->scroll_layer, GSize(window_size.w, title_size.h + text_size.h));
-  scroll_layer_set_content_offset(data->scroll_layer, GPoint(0, 0), false);
 }
 
 static bool prv_did_scroll_to_bottom(Window* window) {

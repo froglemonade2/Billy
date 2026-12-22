@@ -70,11 +70,12 @@ static void prv_load(Window *window) {
   GRect bounds = layer_get_bounds(window_get_root_layer(window));
   ReleaseNotesWindowData *data = window_get_user_data(window);
   data->text = prv_create_release_notes();
-  data->text_layer = formatted_text_layer_create(GRect(5 + ROUND_TEXT_INSET, 0, bounds.size.w - 10 - ROUND_TEXT_INSET * 2, 5000));
+  data->scroll_layer = scroll_layer_create(GRect(0, 0, bounds.size.w, bounds.size.h));
+  data->text_layer = formatted_text_layer_create(SCROLL_TEXT_FRAME(5, 0, bounds.size.w, 5000));
+  formatted_text_layer_flow_in_scroll_layer(data->text_layer, data->scroll_layer);
   formatted_text_layer_set_text(data->text_layer, data->text);
   GSize content_size = formatted_text_layer_get_content_size(data->text_layer);
-  layer_set_frame(data->text_layer, GRect(5 + ROUND_TEXT_INSET, 0, bounds.size.w - 10 - ROUND_TEXT_INSET * 2, content_size.h + 10));
-  data->scroll_layer = scroll_layer_create(GRect(0, 0, bounds.size.w, bounds.size.h));
+  layer_set_frame(data->text_layer, SCROLL_TEXT_FRAME(5, 0, bounds.size.w, content_size.h + 10));
   scroll_layer_set_shadow_hidden(data->scroll_layer, true);
   scroll_layer_set_content_size(data->scroll_layer, layer_get_frame(data->text_layer).size);
   scroll_layer_set_click_config_onto_window(data->scroll_layer, window);
