@@ -15,6 +15,8 @@
  */
 
 #include "session_window.h"
+#include <pebble-events/pebble-events.h>
+#include "../alarms/offline_timer_window.h"
 
 #include "conversation.h"
 #include "conversation_manager.h"
@@ -61,6 +63,8 @@ struct SessionWindow {
   int segments_deleted;
   bool dictation_pending;
   bool dictating_clarification;
+  bool dictating; // The system's dictation screen is up.
+  EventHandle connection_handle;
   int content_height;
   int last_prompt_end_offset;
   time_t query_time;
@@ -105,6 +109,10 @@ static void prv_action_menu_query(ActionMenu *action_menu, const ActionMenuItem 
 static void prv_action_menu_input(ActionMenu *action_menu, const ActionMenuItem *action, void *context);
 static void prv_action_menu_report_thread(ActionMenu *action_menu, const ActionMenuItem *action, void *context);
 static void prv_start_dictation(SessionWindow *sw);
+static bool prv_phone_missing(void);
+static void prv_offer_offline_timer(SessionWindow *sw);
+static void prv_app_connection_changed(bool connected, void *context);
+static void prv_replace_with_offline_timer(SessionWindow *sw);
 static SessionWindow* prv_active_session_window(void);
 static bool prv_submit_clarification_answer(SessionWindow *sw, const char *answer_text, const char *display_override);
 
@@ -131,6 +139,9 @@ void session_window_push(int timeout, char *starting_prompt) {
 static void prv_destroy(SessionWindow *sw) {
   BOBBY_LOG(APP_LOG_LEVEL_INFO, "destroying SessionWindow %p.", sw);
   prv_cancel_timeout(sw);
+  if (sw->connection_handle) {
+    events_connection_service_unsubscribe(sw->connection_handle);
+  }
   dictation_session_destroy(sw->dictation);
   for (int i = sw->segments_deleted; i < sw->segment_count; ++i) {
     segment_layer_destroy(sw->segment_layers[i]);
@@ -164,6 +175,9 @@ static void prv_window_load(Window *window) {
   conversation_manager_set_handler(sw->manager, prv_conversation_manager_handler, sw);
   conversation_manager_set_deletion_handler(sw->manager, prv_conversation_entry_deleted_handler);
   sw->dictation = dictation_session_create(0, prv_dictation_status_callback, sw);
+  sw->connection_handle = events_connection_service_subscribe_context((EventConnectionHandlers) {
+    .pebble_app_connection_handler = prv_app_connection_changed,
+  }, sw);
   dictation_session_enable_confirmation(sw->dictation, settings_get_should_confirm_transcripts());
 
   sw->segment_space = 3;
@@ -241,6 +255,11 @@ static void prv_window_appear(Window *window) {
   }
   if (sw->dictation_pending) {
     sw->dictation_pending = false;
+    if (prv_phone_missing()) {
+      // Nothing to listen with: offer the button timer in place of this empty conversation.
+      prv_replace_with_offline_timer(sw);
+      return;
+    }
     prv_start_dictation(sw);
   }
 }
@@ -258,6 +277,7 @@ static void prv_window_unload(Window *window) {
 
 static void prv_dictation_status_callback(DictationSession *session, DictationSessionStatus status, char *transcript, void *context) {
   SessionWindow *sw = context;
+  sw->dictating = false;
   switch (status) {
   case DictationSessionStatusSuccess:
     if (sw->dictating_clarification) {
@@ -270,8 +290,16 @@ static void prv_dictation_status_callback(DictationSession *session, DictationSe
     }
     sw->query_time = time(NULL);
     break;
+  case DictationSessionStatusFailureConnectivityError:
+    sw->dictating_clarification = false;
+    prv_offer_offline_timer(sw);
+    break;
   default:
     sw->dictating_clarification = false;
+    if (prv_phone_missing()) {
+      prv_offer_offline_timer(sw);
+      break;
+    }
     if (conversation_peek(conversation_manager_get_conversation(sw->manager)) == NULL) {
       window_stack_pop(true);
     }
@@ -576,6 +604,10 @@ static void prv_select_clicked(ClickRecognizerRef recognizer, void *context) {
     return;
   }
   if (conversation_is_idle(conversation_manager_get_conversation(sw->manager))) {
+    if (prv_phone_missing()) {
+      offline_timer_window_push(false);
+      return;
+    }
     prv_start_dictation(sw);
   }
 }
@@ -737,11 +769,50 @@ static void prv_timed_out(void *ctx) {
   window_stack_pop(true);
 }
 
+static bool prv_phone_missing(void) {
+#if ENABLE_FEATURE_FIXED_PROMPT
+  return false;
+#else
+  return !connection_service_peek_pebble_app_connection();
+#endif
+}
+
+static void prv_replace_with_offline_timer(SessionWindow *sw) {
+  const bool close_app_after = sw->timeout != 0;
+  Window *window = sw->window;
+  offline_timer_window_push(close_app_after);
+  window_stack_remove(window, false);
+}
+
+// Shows the button timer: in place of this window if nothing was said yet, otherwise on top of it.
+static void prv_offer_offline_timer(SessionWindow *sw) {
+  if (conversation_peek(conversation_manager_get_conversation(sw->manager)) == NULL) {
+    prv_replace_with_offline_timer(sw);
+  } else {
+    offline_timer_window_push(false);
+  }
+}
+
+// The phone went away while the system was listening: stop waiting for it and offer the button timer.
+static void prv_app_connection_changed(bool connected, void *context) {
+  SessionWindow *sw = context;
+  if (connected || !sw->dictating) {
+    return;
+  }
+  sw->dictating = false;
+  sw->dictating_clarification = false;
+  dictation_session_stop(sw->dictation);
+  prv_offer_offline_timer(sw);
+}
+
 static void prv_start_dictation(SessionWindow *sw) {
   // Dictation needs a ridiculous amount of memory to behave properly.
   free(bmalloc(2048));
 #if !ENABLE_FEATURE_FIXED_PROMPT
-  dictation_session_start(sw->dictation);
+  sw->dictating = dictation_session_start(sw->dictation) == DictationSessionStatusSuccess;
+  if (!sw->dictating && prv_phone_missing()) {
+    prv_offer_offline_timer(sw);
+  }
 #else
   // skip this, just send some nonsense.
   prv_dictation_status_callback(sw->dictation, DictationSessionStatusSuccess, "This is just a test message", sw);

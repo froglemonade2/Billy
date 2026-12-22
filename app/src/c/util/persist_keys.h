@@ -20,7 +20,7 @@
 // These keys are stored centrally so we can avoid accidental collisions.
 // Remember: these numbers can *never* be changed.
 
-// next key: 18
+// next key: 19
 
 // We write the alarm count twice - once before doing any work, and once after.
 // If they disagree we assume the lower number is correct.
@@ -36,6 +36,8 @@
 #define PERSIST_KEY_ALARM_DURATIONS 16
 // Live timers that went off and may still be snoozed or restarted from the system popup.
 #define PERSIST_KEY_ALARM_PARKED 17
+// Last length (seconds) set on the offline timer screen.
+#define PERSIST_KEY_OFFLINE_TIMER_DURATION 18
 
 // Store whether we have successfully requested location consent.
 #define PERSIST_KEY_LOCATION_ENABLED 6
