@@ -30,7 +30,10 @@ function isAndroidCompanionAvailable() {
 }
 
 function shouldWaitForAndroidCompanion(prompt) {
-    return config.getAssistantRuntime() === config.RUNTIME_AUTOMATIC &&
+    // Only wait if an Android companion has ever answered: on an iPhone there is none, and waiting
+    // would add five seconds to every question.
+    return !!localStorage.getItem(COMPANION_SEEN_KEY) &&
+        config.getAssistantRuntime() === config.RUNTIME_AUTOMATIC &&
         !watchTools.shouldExpose(prompt || '') &&
         !isAndroidCompanionAvailable();
 }

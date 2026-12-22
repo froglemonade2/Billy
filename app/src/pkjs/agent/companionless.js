@@ -22,6 +22,7 @@ var promptBuilder = require('./prompt');
 var usage = require('./usage');
 var watchTools = require('./watch_tools');
 var uiTools = require('./ui_tools');
+var quickCommands = require('./quick_commands');
 
 function CompanionlessRuntime(session) {
     this.session = session;
@@ -33,14 +34,21 @@ CompanionlessRuntime.prototype.run = function() {
 
 function runCompanionlessModel(session) {
     var threadId = localHistory.ensureThreadId(session);
-    var searchGrounding = true;
+    var quick = quickCommands.parse(session.prompt);
+    if (quick) {
+        runQuickCommand(session, threadId, quick);
+        return;
+    }
     var tools = uiTools.getDeclarations();
     if (profileTools.shouldExpose(session.prompt)) {
         tools = tools.concat(profileTools.getDeclarations());
     }
-    if (watchTools.shouldExpose(session.prompt)) {
+    var wantsWatchTools = watchTools.shouldExpose(session.prompt);
+    if (wantsWatchTools) {
         tools = tools.concat(watchTools.getDeclarations());
     }
+    // Timers, alarms, reminders and settings never need a web search, which only slows them down.
+    var searchGrounding = !wantsWatchTools;
     var progress = startProgress(session, searchGrounding, tools && tools.length > 0);
     runModelLoop(session, threadId, [{
         type: 'user_input',
@@ -75,13 +83,21 @@ function runModelLoop(session, threadId, history, iteration, progress, searchGro
         if (response.functionCalls && response.functionCalls.length > 0 && iteration < 3) {
             usage.recordGeminiResponse(response);
             appendHistoryItems(history, response.historyItems);
-            executeFunctionCalls(session, history, response.functionCalls, function(stoppedForUser) {
+            executeFunctionCalls(session, history, response.functionCalls, function(stoppedForUser, results) {
                 if (shouldStandDown(session)) {
                     progress.done();
                     return;
                 }
                 if (stoppedForUser) {
                     progress.done();
+                    return;
+                }
+                // A timer or alarm that was set needs no second trip to Gemini: confirm it right away.
+                var confirmation = confirmationFor(response.functionCalls, results);
+                if (confirmation) {
+                    localHistory.recordTurn(threadId, session.prompt, confirmation);
+                    progress.done();
+                    finish(session, confirmation);
                     return;
                 }
                 progress.update('Writing the answer');
@@ -161,9 +177,10 @@ function appendHistoryItems(history, items) {
 
 function executeFunctionCalls(session, history, calls, callback) {
     var index = 0;
+    var results = [];
     function next() {
         if (index >= calls.length) {
-            callback();
+            callback(false, results);
             return;
         }
         var call = calls[index++];
@@ -202,6 +219,7 @@ function executeFunctionCalls(session, history, calls, callback) {
             return;
         }
         watchTools.execute(session, call, function(result) {
+            results[index - 1] = result;
             history.push({
                 type: 'function_result',
                 name: call.name,
@@ -215,6 +233,84 @@ function executeFunctionCalls(session, history, calls, callback) {
         });
     }
     next();
+}
+
+function finish(session, text) {
+    streamText(session, text);
+    session.handleMessage({data: 'd'});
+    session.handleClose({
+        code: 1000,
+        reason: '',
+        wasClean: true
+    });
+}
+
+function argumentsOf(call) {
+    var args = call.arguments || call.args || {};
+    if (typeof args === 'string') {
+        try {
+            return JSON.parse(args);
+        } catch (e) {
+            return {};
+        }
+    }
+    return args;
+}
+
+function describeSet(call) {
+    var args = argumentsOf(call);
+    var name = args.name ? ' ' + args.name : '';
+    if (call.name === 'set_timer') {
+        var seconds = (parseInt(args.duration_seconds, 10) || 0) + (parseInt(args.duration_minutes, 10) || 0) * 60 +
+            (parseInt(args.duration_hours, 10) || 0) * 3600;
+        return (name ? name.trim() + ' timer' : 'Timer') + ' set for ' + quickCommands.describeDuration(seconds) + '.';
+    }
+    var date = new Date(args.time);
+    if (isNaN(date.getTime())) {
+        return null;
+    }
+    return (name ? name.trim() + ' alarm' : 'Alarm') + ' set for ' + quickCommands.describeTime(date) + '.';
+}
+
+// Text to show after the model's calls, if they only set timers or alarms and all worked.
+function confirmationFor(calls, results) {
+    if (!calls || calls.length === 0) {
+        return null;
+    }
+    var lines = [];
+    for (var i = 0; i < calls.length; i++) {
+        var call = calls[i];
+        if ((call.name !== 'set_timer' && call.name !== 'set_alarm') || !results[i] || results[i].status !== 'ok') {
+            return null;
+        }
+        var line = describeSet(call);
+        if (!line) {
+            return null;
+        }
+        lines.push(line);
+    }
+    return lines.join(' ');
+}
+
+// Sets a timer or alarm the user asked for in plain words, without asking Gemini.
+function runQuickCommand(session, threadId, quick) {
+    var call = quick.kind === 'timer' ?
+        {name: 'set_timer', arguments: {duration_seconds: quick.seconds, name: quick.name}} :
+        {name: 'set_alarm', arguments: {time: quick.time, name: quick.name}};
+    console.log('Quick ' + quick.kind + ' without Gemini: ' + JSON.stringify(call.arguments));
+    watchTools.execute(session, call, function(result) {
+        if (shouldStandDown(session)) {
+            return;
+        }
+        var text;
+        if (result && result.status === 'ok') {
+            text = describeSet(call);
+        } else {
+            text = 'I couldn\'t set the ' + quick.kind + ': ' + ((result && result.error) || 'something went wrong.');
+        }
+        localHistory.recordTurn(threadId, session.prompt, text);
+        finish(session, text);
+    });
 }
 
 function streamText(session, text) {
