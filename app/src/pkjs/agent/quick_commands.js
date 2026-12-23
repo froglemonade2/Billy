@@ -20,7 +20,7 @@ var UNIT_SECONDS = {
 // Words that can surround a timer or alarm request without changing what it means.
 var FILLER = ['hey', 'billy', 'please', 'can', 'could', 'would', 'will', 'you', 'i', 'want', 'need',
     'set', 'start', 'make', 'create', 'put', 'add', 'give', 'me', 'my', 'up', 'a', 'an', 'the', 'new',
-    'timer', 'countdown', 'count', 'down', 'for', 'on', 'of', 'and', 'to', 'just', 'quick', 'ok',
+    'timer', 'countdown', 'count', 'down', 'for', 'on', 'of', 'and', 'just', 'quick', 'ok',
     'okay', 'go', 'run', 'it'];
 
 function isFiller(word) {
@@ -132,6 +132,11 @@ function readName(tokens, used) {
         if (used[i] || isFiller(tokens[i])) {
             continue;
         }
+        // "set a timer to 5 minutes" is fine, but "add 5 minutes to my timer" is about another timer.
+        if (tokens[i] === 'to' && used[i + 1]) {
+            used[i] = true;
+            continue;
+        }
         // Only "for <name>" at the end, or "<name> timer", may carry a name.
         var afterFor = false;
         for (var b = i - 1; b >= 0; b--) {
@@ -177,7 +182,7 @@ function hasAny(tokens, words) {
     return false;
 }
 
-var NOT_A_SIMPLE_REQUEST = ['remind', 'reminder', 'reminders', 'cancel', 'delete', 'remove', 'stop', 'clear',
+var NOT_A_SIMPLE_REQUEST = ['add', 'another', 'extra', 'longer', 'shorter', 'existing', 'current', 'remind', 'reminder', 'reminders', 'cancel', 'delete', 'remove', 'stop', 'clear',
     'how', 'what', 'when', 'which', 'why', 'where', 'who', 'is', 'are', 'list', 'show', 'check', 'every',
     'daily', 'tomorrow', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
     'not', 'dont', 'snooze', 'stopwatch', 'left', 'remaining', 'change', 'extend', 'more', 'less'];
